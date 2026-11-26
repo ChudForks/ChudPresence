@@ -6,21 +6,34 @@ import {
   LATEST_ACTIVITY_API_VERSION,
   isSupportedActivityApiVersion,
   isActivityId,
+  isSemanticVersion,
+  missingActivityFeatures,
   normalizeActivityReport,
+  recommendedActivityExtensionVersion,
+  unknownActivityMetadataFields,
+  validateActivityBanner,
   validateActivityIcon,
   validateActivityMetadata,
   validateActivitySource,
 } from './activity-validator.js';
 import {
+  adoptDroppedPresenceSettings,
   mergeActivitySetting,
   mergeActivityPreferences,
   normalizeActivitySettings,
   normalizeActivityPreferences,
+  rejectReservedActivitySettings,
 } from './activity-settings.js';
-import { compareActivityVersions, getActivityRepository } from './activity-repository.js';
+import {
+  foldLegacyPresenceSettings,
+  foldStoredLegacySettings,
+  legacyPresenceSettings,
+} from './activity-legacy-settings.js';
+import { ACTIVITY_REPOSITORY, compareActivityVersions, getActivityRepository } from './activity-repository.js';
+import { gateActivityV2Snapshot } from './activity-v2-page.js';
 import { activityV2ScriptDefinition } from './activity-v2-runtime.js';
 import { ActivityV2HostClient } from './activity-v2-host-client.js';
-import { USER_SCRIPTS_UNAVAILABLE } from '../platform/browser-api.js';
+import { DOCUMENT_UNLOAD_HOLD_MS, USER_SCRIPTS_UNAVAILABLE } from '../platform/browser-api.js';
 import { migratePlatformSettings, activityInstallDefaults, activityInstallCompleted } from '../platform/migration.js';
 import { restoreActivitySession, saveActivitySession } from '../platform/activity-session.js';
 import {
@@ -53,6 +66,10 @@ const MAX_NETWORK_ACTIVITY_CONCURRENCY = 2;
 const MAX_NETWORK_DIAGNOSTICS = 200;
 const PROTECTED_NETWORK_DOMAINS = ['discord.com', 'discordapp.com', 'discordapp.net'];
 const ACTIVITY_STORAGE_PREFIX = 'chudpresence.activityStorage:';
+// Banner images are kept out of the Activity records: those are rewritten on every
+// change and listed for the Library every few seconds, and a banner is far larger.
+const ACTIVITY_BANNER_PREFIX = 'chudpresence.activityBanner:';
+const ACTIVITY_BANNER_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_ACTIVITY_STORAGE_BYTES = 64 * 1024;
 const MAX_ACTIVITY_STORAGE_KEY_LENGTH = 128;
 const MAX_ACTIVITY_LOGS = 200;
@@ -222,8 +239,8 @@ function pageExecutionCode(source, argsJson) {
   ].join('\n');
 }
 
-function scriptDefinition(record, extensionVersion = '0.0.0') {
-  if (record.metadata.apiVersion === 2) return activityV2ScriptDefinition(record);
+function scriptDefinition(record, extensionVersion = '0.0.0', unloadHoldMs = DOCUMENT_UNLOAD_HOLD_MS) {
+  if (record.metadata.apiVersion === 2) return activityV2ScriptDefinition(record, { unloadHoldMs });
   const id = record.metadata.id;
   const code = [
     '(function __runActivityV1() {',
@@ -278,6 +295,24 @@ function scriptDefinition(record, extensionVersion = '0.0.0') {
     '      ? { url, signal: event.signal } : null;',
     '  };',
     '  const __onDocumentNavigationError = () => { __documentNavigation = null; };',
+    // Firefox only (the hold is zero elsewhere). Once Firefox starts to quit it
+    // drops the extension's requests, so pagehide is too late to clear Discord.
+    // beforeunload is early enough, provided it stays open until the message
+    // has reached the background: hence the short synchronous wait. A
+    // navigation the page announced leaves the browser open and is left to
+    // pagehide; a document with no report has nothing to clear.
+    `  const __unloadHoldMs = ${Number(unloadHoldMs) > 0 ? Number(unloadHoldMs) : 0};`,
+    '  let __leavingAt = -Infinity;',
+    '  const __onLeavingNavigate = (event) => {',
+    '    if (event.destination?.sameDocument === false) __leavingAt = performance.now();',
+    '  };',
+    '  const __onDocumentUnloading = (event) => {',
+    '    if (event?.isTrusted !== true || __lifecycleEnded || !__lastReport ||',
+    '        performance.now() - __leavingAt < 2000) return;',
+    '    try { void __request("presence.unloading").catch(() => {}); } catch { return; }',
+    '    const until = performance.now() + __unloadHoldMs;',
+    '    while (performance.now() < until) { /* Keep the unload check open. */ }',
+    '  };',
     // Jellyfin and other SPAs bubble untrusted pagehide/pageshow view events
     // to Window. Native transitions are trusted and, through the legacy target
     // override, target the Document rather than Window, so check trust only.
@@ -300,6 +335,8 @@ function scriptDefinition(record, extensionVersion = '0.0.0') {
     '    for (const callback of __lifecycleCleanups) __runCleanup(callback);',
     '    __lifecycleCleanups.clear();',
     '    window.removeEventListener("pagehide", __onDocumentEnd);',
+    '    window.removeEventListener("beforeunload", __onDocumentUnloading);',
+    '    window.navigation?.removeEventListener?.("navigate", __onLeavingNavigate);',
     '    window.navigation?.removeEventListener?.("navigate", __onDocumentNavigate);',
     '    window.navigation?.removeEventListener?.("navigateerror", __onDocumentNavigationError);',
     '    try { __runtimePort?.disconnect?.(); } catch {}',
@@ -323,6 +360,10 @@ function scriptDefinition(record, extensionVersion = '0.0.0') {
     // Not { once: true }: an ignored SPA view event must not consume the
     // listener before the browser's native pagehide arrives.
     '  window.addEventListener("pagehide", __onDocumentEnd);',
+    '  if (__unloadHoldMs > 0) {',
+    '    window.addEventListener("beforeunload", __onDocumentUnloading);',
+    '    window.navigation?.addEventListener?.("navigate", __onLeavingNavigate);',
+    '  }',
     '  if (__navigationGraceMs > 0 && window === window.top) {',
     '    window.navigation?.addEventListener?.("navigate", __onDocumentNavigate);',
     '    window.navigation?.addEventListener?.("navigateerror", __onDocumentNavigationError);',
@@ -812,12 +853,15 @@ function matchesActivityUrl(record, url) {
 }
 
 export class ActivityManager {
-  constructor({ api = extensionApi(), onReport = () => {}, onClear = () => {}, onAttention = () => {}, fetchImpl = globalThis.fetch, v2Host, sessionContext } = {}) {
+  constructor({ api = extensionApi(), onReport = () => {}, onClear = () => {}, onAttention = () => {}, onUnloading = () => {},
+    fetchImpl = globalThis.fetch, v2Host, sessionContext, unloadHoldMs = DOCUMENT_UNLOAD_HOLD_MS } = {}) {
     if (!api?.storage?.local) throw new Error('Extension storage API is required.');
     this.api = api;
     this.onReport = onReport;
     this.onAttention = onAttention;
     this.onClear = onClear;
+    this.onUnloading = onUnloading;
+    this.unloadHoldMs = unloadHoldMs;
     this.fetchImpl = fetchImpl;
     this.records = null;
     this.loadPromise = null;
@@ -852,6 +896,13 @@ export class ActivityManager {
         }
         await this.handleUserScriptMessage({ ...session.identity, requestId: 'host-clear', operation: 'presence.clear', payload: { closing: true } }, session.sender);
       },
+      // An idle sandbox has not failed: the page is neither aborted nor
+      // blocked, and its next snapshot starts a fresh sandbox that reports
+      // only if the Activity finds itself active. Its presence is cleared
+      // exactly as a failure's is, so a quiet page never stays on Discord.
+      onExpire: async (session) => {
+        await this.handleUserScriptMessage({ ...session.identity, requestId: 'host-expire', operation: 'presence.clear', payload: { closing: true } }, session.sender);
+      },
     });
   }
 
@@ -869,6 +920,8 @@ export class ActivityManager {
       const result = await this.api.storage.local.get(STORAGE_KEY);
       const value = result?.[STORAGE_KEY];
       this.records = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+      // Activities installed before 2.2.0 may still repeat a presence option; give it one switch.
+      foldStoredLegacySettings(this.records);
       await restoreActivitySession(this);
       return this.records;
     })();
@@ -910,6 +963,11 @@ export class ActivityManager {
         : record.metadata.minExtensionVersion && compareActivityVersions(runtimeVersion, record.metadata.minExtensionVersion) < 0
           ? `Requires ChudPresence v${record.metadata.minExtensionVersion} or newer`
           : '';
+      const recommendedExtensionVersion = recommendedActivityExtensionVersion(record.metadata);
+      // A legacy Activity's own switch for a presence option is shown as that option alone.
+      const legacySettings = legacyPresenceSettings(record.metadata);
+      const settings = Array.isArray(record.metadata.settings)
+        ? record.metadata.settings.filter((setting) => !legacySettings.includes(setting)) : [];
       return redactActivityCapability({
         id: record.metadata.id,
         name: record.metadata.name,
@@ -917,15 +975,26 @@ export class ActivityManager {
         version: record.metadata.version,
         apiVersion: record.metadata.apiVersion,
         compatibilityStatus,
+        ...(isSemanticVersion(record.metadata.minExtensionVersion)
+          ? { minExtensionVersion: record.metadata.minExtensionVersion } : {}),
+        ...(recommendedExtensionVersion ? { recommendedExtensionVersion } : {}),
+        ...(Array.isArray(record.metadata.optionalFeatures)
+          ? { optionalFeatures: structuredClone(record.metadata.optionalFeatures) } : {}),
+        // The features this Activity goes without until ChudPresence updates.
+        missingFeatures: compatibilityStatus ? null : missingActivityFeatures(record.metadata, runtimeVersion),
+        // Fields a later version added, which this version keeps but does not use.
+        ignoredFields: unknownActivityMetadataFields(record.metadata),
+        ignoredReportFields: diagnostics.ignoredReportFields || [],
         matches: activityMatchPatterns(record),
         ...(hasConfiguredSiteAccess(record.metadata) ? {
           siteAccess: record.metadata.siteAccess, sites: configuredActivitySites(record),
         } : {}),
         network: Array.isArray(record.metadata.network) ? [...record.metadata.network] : [],
         ...(record.metadata.apiVersion === 2 ? { pageAccess: structuredClone(record.metadata.pageAccess || {}) } : {}),
-        settings: Array.isArray(record.metadata.settings) ? structuredClone(record.metadata.settings) : [],
+        settings: structuredClone(settings),
+        ...(legacySettings.length ? { legacySettings: legacySettings.map(({ id, label }) => ({ id, label })) } : {}),
         ...(record.metadata.settingsUi ? { settingsUi: structuredClone(record.metadata.settingsUi) } : {}),
-        settingValues: normalizeActivitySettings(record.metadata.settings || [], record.settingValues),
+        settingValues: normalizeActivitySettings(settings, record.settingValues),
         rawReport: diagnostics.rawReport || null,
         normalizedReport: diagnostics.normalizedReport || null,
         lastReport: diagnostics.lastReport || null,
@@ -944,6 +1013,8 @@ export class ActivityManager {
           : { type: 'local' },
         preferences: normalizeActivityPreferences(record.preferences),
         icon: record.icon ? `data:image/png;base64,${record.icon}` : '',
+        // Only the banner's identity is listed; the Library asks for the image itself once.
+        banner: typeof record.banner?.sha256 === 'string' ? { sha256: record.banner.sha256 } : null,
         installedAt: record.installedAt,
         updatedAt: record.updatedAt,
         status: compatibilityStatus
@@ -1005,6 +1076,27 @@ export class ActivityManager {
 
   preferencesFor(id) {
     return normalizeActivityPreferences(this.records?.[id]?.preferences);
+  }
+
+  /**
+   * The public address of an Activity's logo, which the presence shows when it has no
+   * usable artwork. The logo the Activity declares comes first, so it works however the
+   * package was installed. Otherwise a catalog install points at its icon in the revision
+   * it came from, and the bundled YouTube Activity at the V1 repository's copy. A local
+   * package without a declared logo has no public one, so Discord shows ChudPresence's.
+   */
+  presenceLogoFor(id) {
+    const record = this.records?.[id];
+    if (typeof record?.metadata?.presence?.logo === 'string' && record.metadata.presence.logo) {
+      return record.metadata.presence.logo;
+    }
+    const source = record?.source;
+    if (!record?.icon) return '';
+    if (source?.type === 'repository' && source.iconSha256) {
+      const repository = getActivityRepository(source.repository);
+      return repository ? `${repository.rawBaseUrl}${source.revision}/activities/${id}/icon.png` : '';
+    }
+    return source?.type === 'bundled' ? `${ACTIVITY_REPOSITORY.baseUrl}activities/${id}/icon.png` : '';
   }
 
   settingsFor(id) {
@@ -1111,6 +1203,13 @@ export class ActivityManager {
   async setActivitySettingInternal(id, settingId, value) {
     const record = (await this.load())[id];
     if (!record) throw new Error(`Activity ${id} is not installed.`);
+    if (legacyPresenceSettings(record.metadata).some((setting) => setting.id === settingId)) {
+      // A folded legacy switch is the presence option of the same name.
+      if (typeof value !== 'boolean') throw new Error(`Value for Activity setting ${settingId} is invalid.`);
+      await this.setPreferencesInternal(id, { [settingId]: value });
+      const settings = this.settingsFor(id);
+      return { id, settingId, value: settings[settingId], settings };
+    }
     const definitions = record.metadata.settings || [];
     const previous = normalizeActivitySettings(definitions, record.settingValues);
     const next = mergeActivitySetting(definitions, previous, settingId, value);
@@ -1205,7 +1304,7 @@ export class ActivityManager {
   }
 
   async register(record) {
-    validateActivityMetadata(record?.metadata);
+    validateActivityMetadata(record?.metadata, { lenient: true });
     validateActivitySource(record?.code);
     if (!isSupportedActivityApiVersion(record.metadata.apiVersion)) {
       throw new Error(`Activity API version ${record.metadata.apiVersion} is not supported.`);
@@ -1228,7 +1327,7 @@ export class ActivityManager {
       await this.unregister(record.metadata.id);
       return;
     }
-    const definition = scriptDefinition(record, extensionVersion(this.api));
+    const definition = scriptDefinition(record, extensionVersion(this.api), this.unloadHoldMs);
     await this.api.userScripts.configureWorld(activityWorldConfiguration(definition, record.metadata.apiVersion));
     const registered = await this.installedScripts();
     if (registered.some((script) => script.id === definition.id)) {
@@ -1243,13 +1342,21 @@ export class ActivityManager {
   }
 
   async installInternal(activityPackage) {
-    const metadata = validateActivityMetadata(activityPackage?.metadata);
+    const metadata = validateActivityMetadata(activityPackage?.metadata, { lenient: true });
+    // Only new packages are held to this; stored ones keep loading until updated. Packages
+    // written for ChudPresence before 2.2.0 may repeat an on/off option, which folds into it.
+    const legacySettings = legacyPresenceSettings(metadata);
+    rejectReservedActivitySettings((metadata.settings || []).filter((setting) => !legacySettings.includes(setting)));
     if (!isSupportedActivityApiVersion(metadata.apiVersion)) throw new Error('This Activity requires an unsupported API version.');
     const code = validateActivitySource(activityPackage?.source);
     const icon = validateActivityIcon(activityPackage?.icon);
     if (Boolean(metadata.icon) !== Boolean(icon)) {
       throw new Error('Activity icon metadata and package icon must be supplied together.');
     }
+    const banner = validateActivityBanner(activityPackage?.banner);
+    const bannerSha256 = banner
+      ? await sha256Hex(Uint8Array.from(atob(banner.data), (character) => character.charCodeAt(0)))
+      : '';
     const sourceType = activityPackage?.sourceType === 'repository' ? 'repository'
       : activityPackage?.sourceType === 'bundled' ? 'bundled' : 'local';
     let source = { type: sourceType };
@@ -1260,7 +1367,9 @@ export class ActivityManager {
           !/^[a-f0-9]{64}$/i.test(provenance.codeSha256 || '') ||
           !/^[a-f0-9]{64}$/i.test(provenance.metadataSha256 || '') ||
           (icon && !/^[a-f0-9]{64}$/i.test(provenance.iconSha256 || '')) ||
-          (!icon && provenance.iconSha256 !== undefined)) {
+          (!icon && provenance.iconSha256 !== undefined) ||
+          (banner && !/^[a-f0-9]{64}$/i.test(provenance.bannerSha256 || '')) ||
+          (!banner && provenance.bannerSha256 !== undefined)) {
         throw new Error('Repository Activity package is missing valid immutable provenance. Refresh the catalog and retry.');
       }
       if (await sha256Hex(code) !== provenance.codeSha256.toLowerCase()) {
@@ -1271,7 +1380,7 @@ export class ActivityManager {
         throw new Error('Repository Activity metadata no longer matches its provenance hash.');
       }
       let sourceMetadata;
-      try { sourceMetadata = validateActivityMetadata(JSON.parse(activityPackage.metadataSource)); }
+      try { sourceMetadata = validateActivityMetadata(JSON.parse(activityPackage.metadataSource), { lenient: true }); }
       catch { throw new Error('Repository Activity source metadata is invalid.'); }
       if (JSON.stringify(sourceMetadata) !== JSON.stringify(metadata)) {
         throw new Error('Repository Activity metadata does not match its source package.');
@@ -1282,6 +1391,9 @@ export class ActivityManager {
           throw new Error('Repository Activity icon no longer matches its provenance hash.');
         }
       }
+      if (banner && bannerSha256 !== provenance.bannerSha256.toLowerCase()) {
+        throw new Error('Repository Activity banner no longer matches its provenance hash.');
+      }
       source = {
         type: 'repository',
         repository: provenance.repository,
@@ -1289,6 +1401,7 @@ export class ActivityManager {
         codeSha256: provenance.codeSha256.toLowerCase(),
         metadataSha256: provenance.metadataSha256.toLowerCase(),
         ...(icon ? { iconSha256: provenance.iconSha256.toLowerCase() } : {}),
+        ...(banner ? { bannerSha256 } : {}),
       };
     }
     const records = await this.load();
@@ -1303,8 +1416,10 @@ export class ActivityManager {
       installedAt: previous?.installedAt || now,
       updatedAt: now,
       source,
-      preferences: normalizeActivityPreferences(previous?.preferences || defaults.preferences),
-      settingValues: normalizeActivitySettings(metadata.settings || [], previous?.settingValues),
+      ...foldLegacyPresenceSettings(metadata,
+        adoptDroppedPresenceSettings(previous?.preferences || defaults.preferences,
+          previous?.metadata?.settings, previous?.settingValues, metadata.settings),
+        previous?.settingValues),
       ...(hasConfiguredSiteAccess(metadata) ? { sites: configuredActivitySites(previous || { metadata }) } : {}),
       ...(previous && (previous.pendingUpgrade || previous.metadata.version !== metadata.version)
         ? (() => {
@@ -1315,6 +1430,7 @@ export class ActivityManager {
           })()
         : {}),
       ...(icon ? { icon } : {}),
+      ...(banner ? { banner: { type: banner.type, sha256: bannerSha256 } } : {}),
     };
 
     if (previous) await this.notifyActivityTeardown(metadata.id, 'updated');
@@ -1341,6 +1457,7 @@ export class ActivityManager {
       }
       throw error;
     }
+    if (banner || previous?.banner) await this.storeActivityBanner(record, banner);
     await activityInstallCompleted(metadata.id, this.api);
     if (previous) {
       if (record.enabled) {
@@ -1355,6 +1472,32 @@ export class ActivityManager {
       await this.injectMatchingTabs(record);
     }
     return { id: metadata.id, name: metadata.name, version: metadata.version };
+  }
+
+  // The banner is decoration. An Activity whose artwork cannot be stored is still
+  // installed, and is shown as one without a banner.
+  async storeActivityBanner(record, banner) {
+    const key = `${ACTIVITY_BANNER_PREFIX}${record.metadata.id}`;
+    try {
+      if (banner) await this.api.storage.local.set({ [key]: { ...banner, sha256: record.banner.sha256 } });
+      else await this.api.storage.local.remove(key);
+    } catch {
+      if (!banner) return;
+      delete record.banner;
+      await this.save().catch(() => {});
+    }
+  }
+
+  /** The stored banner of an installed Activity as a data URL, or '' when it has none. */
+  async banner(id) {
+    const records = await this.load();
+    const expected = isActivityId(id) ? records[id]?.banner : null;
+    if (!expected) return '';
+    const key = `${ACTIVITY_BANNER_PREFIX}${id}`;
+    const stored = (await this.api.storage.local.get(key))?.[key];
+    if (!stored || stored.sha256 !== expected.sha256 || stored.type !== expected.type ||
+        !ACTIVITY_BANNER_TYPES.has(stored.type) || typeof stored.data !== 'string') return '';
+    return `data:${stored.type};base64,${stored.data}`;
   }
 
   async unregister(id) {
@@ -1401,7 +1544,7 @@ export class ActivityManager {
     if (!Number.isInteger(tab?.id) || typeof this.api.userScripts?.execute !== 'function') return false;
     try {
       const results = await this.api.userScripts.execute({
-        js: scriptDefinition(record, extensionVersion(this.api)).js,
+        js: scriptDefinition(record, extensionVersion(this.api), this.unloadHoldMs).js,
         target: {
           tabId: tab.id,
           ...(record.metadata.frames === 'all' ? { allFrames: true } : {}),
@@ -1460,7 +1603,7 @@ export class ActivityManager {
         injectImmediately: true,
       }).catch(() => {});
       const results = await this.api.userScripts.execute({
-        js: scriptDefinition(record, extensionVersion(this.api)).js,
+        js: scriptDefinition(record, extensionVersion(this.api), this.unloadHoldMs).js,
         target: { tabId: context.tabId, documentIds: [context.documentId] },
         world: 'USER_SCRIPT',
         worldId: activityWorldId(id, record.metadata.apiVersion),
@@ -1507,6 +1650,9 @@ export class ActivityManager {
         await this.register(previous).then(() => this.injectMatchingTabs(previous)).catch(() => {});
       }
       throw error;
+    }
+    if (previous.banner) {
+      try { await this.api.storage.local.remove(`${ACTIVITY_BANNER_PREFIX}${id}`); } catch {}
     }
     this.activityDiagnostics.delete(id);
     this.activityLogs = this.activityLogs.filter((entry) => entry.activityId !== id);
@@ -1672,15 +1818,31 @@ export class ActivityManager {
     const record = records[id];
     if (!record) throw new Error(`Activity ${id} is not installed.`);
     const previous = record.preferences;
+    const previousValues = record.settingValues;
     record.preferences = mergeActivityPreferences(previous, patch);
+    // A legacy Activity's own switch for an option follows it, and its code hears the change.
+    const legacySettings = legacyPresenceSettings(record.metadata);
+    const changedSettings = [];
+    if (legacySettings.length) {
+      const values = normalizeActivitySettings(record.metadata.settings, previousValues);
+      for (const { id: settingId } of legacySettings) {
+        if (values[settingId] === record.preferences[settingId]) continue;
+        values[settingId] = record.preferences[settingId];
+        changedSettings.push(settingId);
+      }
+      record.settingValues = values;
+    }
     record.updatedAt = Date.now();
     try {
       await this.save();
     } catch (error) {
       if (previous === undefined) delete record.preferences;
       else record.preferences = previous;
+      if (previousValues === undefined) delete record.settingValues;
+      else record.settingValues = previousValues;
       throw error;
     }
+    for (const settingId of changedSettings) await this.notifyActivitySettingsChanged(id, settingId);
     return { id, preferences: normalizeActivityPreferences(record.preferences) };
   }
 
@@ -1780,7 +1942,7 @@ export class ActivityManager {
         continue;
       }
       try {
-        record.metadata = validateActivityMetadata(record.metadata);
+        record.metadata = validateActivityMetadata(record.metadata, { lenient: true });
         validateActivitySource(record.code);
         delete record.compatibilityStatus;
       } catch (error) {
@@ -1813,7 +1975,7 @@ export class ActivityManager {
       }
       try {
         const exists = registered.some((script) => script.id === activityScriptId(record.metadata.id));
-        const definition = scriptDefinition(record, extensionVersion(this.api));
+        const definition = scriptDefinition(record, extensionVersion(this.api), this.unloadHoldMs);
         await this.api.userScripts.configureWorld(activityWorldConfiguration(definition, record.metadata.apiVersion));
         if (exists) await this.api.userScripts.update([definition]);
         else await this.api.userScripts.register([definition]);
@@ -2276,6 +2438,8 @@ export class ActivityManager {
         reportValue = message.payload?.report;
       } else if (message.operation === 'presence.clear') {
         operation = 'clear';
+      } else if (message.operation === 'presence.unloading') {
+        operation = 'unloading';
       } else if (message.operation === 'page.execute') {
         operation = 'page.execute';
         pageRequest = message.payload;
@@ -2306,7 +2470,9 @@ export class ActivityManager {
       return false;
     }
 
-    if (!(record.metadata.apiVersion === 2 && operation === 'clear') && !this.allowReport(id, tabId)) {
+    // A document signals that it is unloading at most once per unload, and a
+    // repeat cannot extend the hold: a busy Activity must not lose the signal.
+    if (operation !== 'unloading' && !(record.metadata.apiVersion === 2 && operation === 'clear') && !this.allowReport(id, tabId)) {
       return respond(false, null, 'rate_limited', 'The Activity has sent too many requests.');
     }
 
@@ -2382,12 +2548,15 @@ export class ActivityManager {
     if (operation === 'sandbox.update') {
       if (!Number.isInteger(sender.frameId)) return respond(false, null, 'unsupported_context', 'A document-bound frame is required.');
       try {
+        // Setting-gated reads are withheld here, where the user's settings live,
+        // so the sandbox never receives one the user has not switched on.
+        const snapshot = gateActivityV2Snapshot(record.metadata.pageAccess, this.settingsFor(id), message.payload?.snapshot);
         const data = await this.v2Host.update({
           identity: {
             type: 'CHUDPRESENCE_ACTIVITY_REQUEST', activityId: id, activityVersion: record.metadata.version,
             apiVersion: 2, capability: record.capability,
           },
-          sender: { ...sender, tab: { id: tabId } }, source: record.code, snapshot: message.payload?.snapshot,
+          sender: { ...sender, tab: { id: tabId } }, source: record.code, snapshot,
         });
         return respond(true, data);
       } catch (error) { return respond(false, null, 'sandbox_error', String(error.message || 'Could not update Activity sandbox.').slice(0, 240)); }
@@ -2444,6 +2613,20 @@ export class ActivityManager {
       }
     }
 
+    if (operation === 'unloading') {
+      // The document may be about to close, perhaps with the whole browser.
+      // Its report and runtime stay as they are: only the document that owns
+      // the live report can have it withheld, and a real close or the end of
+      // the hold decides what happens next.
+      const frameId = Number.isInteger(sender.frameId) ? sender.frameId : 0;
+      const seen = this.lastSeen.get(id)?.get(tabId)?.get(frameId);
+      if (!seen || seen.active === false || !seen.documentId || seen.documentId !== sender.documentId) {
+        return respond(true, { held: false });
+      }
+      await this.onUnloading(id, tabId, sender.documentId, frameId);
+      return respond(true, { held: true });
+    }
+
     if (operation === 'clear') {
       const frameId = Number.isInteger(sender.frameId) ? sender.frameId : 0;
       const tabs = this.lastSeen.get(id);
@@ -2478,8 +2661,10 @@ export class ActivityManager {
     }
 
     let report;
+    // Fields a later extension version added are left out of the presence and listed for developers.
+    const ignoredReportFields = [];
     try {
-      report = normalizeActivityReport(reportValue, record.metadata.apiVersion);
+      report = normalizeActivityReport(reportValue, record.metadata.apiVersion, { lenient: true, ignored: ignoredReportFields });
     } catch (error) {
       return respond(false, null, 'invalid_report', String(error.message || 'Activity report was invalid').slice(0, 240));
     }
@@ -2538,6 +2723,7 @@ export class ActivityManager {
     const diagnostics = this.activityDiagnostics.get(id) || {};
     diagnostics.rawReport = sanitizeDiagnosticValue(reportValue);
     diagnostics.normalizedReport = sanitizeDiagnosticValue(presenceTrack);
+    diagnostics.ignoredReportFields = sanitizeDiagnosticValue([...new Set(ignoredReportFields)].slice(0, 32));
     diagnostics.lastReport = {
       timestamp: new Date().toISOString(),
       tabId,

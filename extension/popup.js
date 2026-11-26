@@ -1,7 +1,6 @@
 import { browserApi, isFirefox, FIREFOX_ONBOARDING_KEY } from './platform/browser-api.js';
 import { DEFAULT_SETTINGS, normalizeSettings } from './core/settings.js';
-import { DEFAULT_ACTIVITY_PREFERENCES } from './core/activity-settings.js';
-import { renderActivitySites } from './activity-sites-ui.js';
+import { activityOptionKey, activityOptionMessage, activityOptionValue, readActivityOption, renderActivityOptions, writeActivityOption } from './activity-settings-ui.js';
 import { createPopupPriorityEditor } from './popup-priority.js';
 import { createPopupLink } from './popup-link.js';
 
@@ -31,13 +30,28 @@ const artEl = document.getElementById('art');
 const artFallback = document.getElementById('art-fallback');
 const titleEl = document.getElementById('title');
 const artistEl = document.getElementById('artist');
+const albumLine = document.getElementById('album-line');
+const albumEl = document.getElementById('album');
 const kickerEl = document.getElementById('kicker');
 const hintEl = document.getElementById('hint');
 const presenceState = document.getElementById('presence-state');
 const discordAction = document.getElementById('discord-action');
 const settingsDiscordAction = document.getElementById('settings-discord-action');
 const discordStatus = document.getElementById('discord-status');
+const discordAccountMenu = document.getElementById('discord-accounts');
+const discordAccountList = document.getElementById('discord-account-list');
+const settingsAccountList = document.getElementById('settings-account-list');
+const discordAddAccount = document.getElementById('discord-add-account');
+const discordDisconnect = document.getElementById('discord-disconnect');
+const accountNotices = [document.getElementById('discord-notice'), document.getElementById('settings-account-notice')];
+const publishAllRow = document.getElementById('publish-all-row');
+const publishAllSummary = document.getElementById('publish-all-summary');
+discordAccountMenu.hidden = true;
 const activeServiceIcon = document.getElementById('active-service-icon');
+const artGlow = document.getElementById('art-glow');
+const quickEnabled = document.getElementById('quick-enabled');
+const stage = document.getElementById('now');
+let failedArtwork = '';
 let lastState = null;
 let installedActivities = [];
 let currentActivityTab = null;
@@ -45,13 +59,12 @@ const currentActivityTabReady = (globalThis.browser || globalThis.chrome).tabs?.
   .then(tabs => { currentActivityTab = tabs[0] || null; }).catch(() => {});
 let formHasLoaded = false;
 let saveTimer = 0;
+let lastDelivery = {};
+let accountBusy = false;
+let accountError = '';
+let renderedAccounts = '';
+const failedAvatars = new Set();
 const priorityEditor = createPopupPriorityEditor({ document, sendMessage: activityMessage, onApplied: () => { void refresh(); } });
-
-const activityStatusOptions = Object.freeze([
-  ['app', 'Activity name'],
-  ['artist', 'Artist / creator'],
-  ['track', 'Media title'],
-]);
 
 function setSafeIcon(image, icon) {
   image.onerror = () => {
@@ -78,6 +91,18 @@ function isYouTubeMusicTrack(track) {
   return track?.activityId === 'youtube-music' || track?.source === 'youtubeMusic';
 }
 
+/** Music gets its own stage layout; video and other Activities keep theirs. */
+function isMusicTrack(state) {
+  return state.finalPresenceIntent?.type === 'listening' || state.track?.kind === 'song';
+}
+
+/** The album, when the Activity reports one that does not just repeat the title or artist line. */
+function albumText(track, title, artist) {
+  const album = String(track?.media?.album || track?.album || '').trim();
+  const repeats = (text) => text.trim().toLocaleLowerCase() === album.toLocaleLowerCase();
+  return album && !repeats(title) && !repeats(artist) ? album : '';
+}
+
 function showYouTubeMusicPauseMark(track, title) {
   if (!title || !isYouTubeMusicTrack(track)) return false;
   if (track.playback?.state) return track.playback.state === 'paused';
@@ -100,7 +125,7 @@ function renderInstalledActivityTiles() {
     const name = document.createElement('strong');
     name.textContent = activity.name;
     const status = document.createElement('small');
-    status.textContent = activity.enabled ? 'Installed Activity · Enabled' : 'Installed Activity · Disabled';
+    status.textContent = activity.enabled ? 'On' : 'Off';
     copy.append(name, status);
     const stateMark = document.createElement('i');
     stateMark.setAttribute('aria-hidden', 'true');
@@ -108,6 +133,56 @@ function renderInstalledActivityTiles() {
     tile.addEventListener('click', () => showActivitySettings(activity.id));
     serviceGrid.append(tile);
   }
+  document.getElementById('service-empty').hidden = installedActivities.length > 0;
+}
+
+/** Mark the Activity that currently supplies the presence preview. */
+function renderLiveActivityTile(liveId) {
+  for (const tile of document.querySelector('.service-grid').querySelectorAll('[data-activity-id]')) {
+    const live = Boolean(liveId) && tile.dataset.activityId === liveId;
+    const enabled = tile.classList.contains('enabled');
+    tile.classList.toggle('is-live', live);
+    const status = tile.querySelector('small');
+    if (status) status.textContent = live ? 'Live' : enabled ? 'On' : 'Off';
+  }
+}
+
+/**
+ * Wide artwork (video thumbnails) fills the stage; square artwork (covers) sits beside the title; tall artwork
+ * (movie, show, and anime posters) stands uncropped beside the title.
+ */
+function artworkShape(activityType = '', assumed = '') {
+  const { naturalWidth: width, naturalHeight: height } = artEl;
+  if (width && height) {
+    if (width >= height * 1.25) return 'wide';
+    return height >= width * 1.2 ? 'poster' : 'square';
+  }
+  // Until the image reports its size, music is assumed to be a cover.
+  return assumed || (activityType === 'listening' ? 'square' : 'wide');
+}
+
+function formatClock(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor((total % 3600) / 60);
+  const rest = String(total % 60).padStart(2, '0');
+  return total >= 3600 ? `${Math.floor(total / 3600)}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`;
+}
+
+/** Show media position the way Discord's progress bar will; hidden for live or untimed activity. */
+function renderProgress(track, active, playing) {
+  const row = document.getElementById('presence-progress');
+  const playback = track?.playback || {};
+  const position = Number(playback.position ?? track?.position) || 0;
+  const duration = Number(playback.duration ?? track?.duration) || 0;
+  const timed = active && duration > 0 && position <= duration && !(playback.live ?? track?.live) && !playback.elapsed;
+  row.hidden = !timed;
+  if (!timed) return;
+  row.classList.toggle('is-paused', !playing);
+  const bar = document.getElementById('progress-bar');
+  bar.max = duration;
+  bar.value = position;
+  document.getElementById('progress-elapsed').textContent = formatClock(position);
+  document.getElementById('progress-total').textContent = formatClock(duration);
 }
 
 function renderInstalledActivitySettings(openActivityId = '') {
@@ -121,7 +196,6 @@ function renderInstalledActivitySettings(openActivityId = '') {
 
   const template = document.getElementById('service-settings-template');
   for (const activity of installedActivities) {
-    const preferences = { ...DEFAULT_ACTIVITY_PREFERENCES, ...activity.preferences };
     const card = template.content.firstElementChild.cloneNode(true);
     card.classList.add('activity-settings-card');
     card.dataset.activityId = activity.id;
@@ -139,46 +213,11 @@ function renderInstalledActivitySettings(openActivityId = '') {
     master.setAttribute('aria-label', `Enable ${activity.name}`);
     master.addEventListener('click', (event) => event.stopPropagation());
 
-    for (const [settingType, preferenceName] of Object.entries({
-      paused: 'showPaused',
-      artwork: 'showArtwork',
-      timestamps: 'showTimestamps',
-      buttons: 'showButtons',
-    })) {
-      const input = card.querySelector(`[data-setting="${settingType}"]`);
-      input.checked = typeof preferences[preferenceName] === 'boolean'
-        ? preferences[preferenceName]
-        : DEFAULT_ACTIVITY_PREFERENCES[preferenceName];
-      input.dataset.activityPreference = preferenceName;
-      input.dataset.activityId = activity.id;
-      input.disabled = activity.enabled !== true;
-      const accessibleLabel = preferenceName === 'showArtwork' ? 'Show artwork' :
-        preferenceName === 'showTimestamps' ? 'Show playback progress' :
-          preferenceName === 'showButtons' ? 'Show action buttons' : 'Show while paused';
-      input.setAttribute('aria-label', `${accessibleLabel} for ${activity.name}`);
-    }
-
-    const statusSelect = card.querySelector('[data-setting="status"]');
-    statusSelect.closest('.compact-row')?.querySelector('strong')?.replaceChildren('Status display');
-    statusSelect.replaceChildren();
-    const statusLabels = activity.settingsUi?.statusLabels;
-    for (const [value, fallbackLabel] of activityStatusOptions) {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = statusLabels?.[value] || fallbackLabel;
-      statusSelect.append(option);
-    }
-    statusSelect.value = activityStatusOptions.some(([value]) => value === preferences.statusDisplay)
-      ? preferences.statusDisplay
-      : DEFAULT_ACTIVITY_PREFERENCES.statusDisplay;
-    statusSelect.dataset.activityPreference = 'statusDisplay';
-    statusSelect.dataset.activityId = activity.id;
-    statusSelect.disabled = activity.enabled !== true;
-    statusSelect.setAttribute('aria-label', `Status display for ${activity.name}`);
-    const servers = renderActivitySites({ document, activity, api: globalThis.browser || globalThis.chrome,
-      sendMessage: activityMessage, currentTab: currentActivityTab,
-      onChanged: () => refreshInstalledActivities(activity.id) });
-    if (servers) card.append(servers);
+    // The same panel the Library shows. Its changes reach the form's change listener.
+    card.querySelector('.service-options').replaceChildren(renderActivityOptions({ document, activity, sites: {
+      api: globalThis.browser || globalThis.chrome, sendMessage: activityMessage, currentTab: currentActivityTab,
+      onChanged: () => refreshInstalledActivities(activity.id),
+    } }));
     container.append(card);
   }
 }
@@ -257,19 +296,243 @@ function readForm() {
   return settings;
 }
 
+/** Saved Discord accounts as the worker reports them. Tokens never reach the popup. */
+function savedAccounts(delivery, authenticated) {
+  const accounts = Array.isArray(delivery.accounts)
+    ? delivery.accounts.filter(account => typeof account?.id === 'string' && account.id)
+      .map(account => ({
+        id: account.id,
+        username: String(account.username || 'Discord account'),
+        active: account.active === true,
+        avatarUrl: typeof account.avatarUrl === 'string' && account.avatarUrl.startsWith('https://cdn.discordapp.com/avatars/')
+          ? account.avatarUrl : '',
+      }))
+    : [];
+  // A worker from before saved accounts reports only the connected user.
+  if (!accounts.length && authenticated) {
+    return [{ id: '', username: delivery.user?.username || 'Discord account', active: true }];
+  }
+  return accounts;
+}
+
+function setButtonText(button, text) {
+  const textNode = button.querySelector('span');
+  if (textNode) textNode.textContent = text;
+  else button.textContent = text;
+}
+
+/** The Discord profile picture over a coloured initial, which stays if the picture is missing or fails. */
+function accountAvatar(account) {
+  const avatar = document.createElement('i');
+  let hash = 0;
+  for (const character of account.id || account.username) hash = (hash * 31 + character.charCodeAt(0)) >>> 0;
+  avatar.className = `account-avatar tone-${hash % 6}`;
+  avatar.setAttribute('aria-hidden', 'true');
+  avatar.textContent = [...account.username.trim()][0]?.toLocaleUpperCase() || '?';
+  if (account.avatarUrl && !failedAvatars.has(account.avatarUrl)) {
+    const image = document.createElement('img');
+    image.alt = '';
+    image.referrerPolicy = 'no-referrer';
+    image.decoding = 'async';
+    image.addEventListener('error', () => {
+      failedAvatars.add(account.avatarUrl);
+      image.remove();
+      avatar.classList.remove('has-image');
+    });
+    image.src = account.avatarUrl;
+    avatar.classList.add('has-image');
+    avatar.append(image);
+  }
+  return avatar;
+}
+
+function accountRow(account) {
+  const item = document.createElement('li');
+  const option = document.createElement('button');
+  option.type = 'button';
+  option.className = 'account-option';
+  option.dataset.accountId = account.id;
+  if (account.active) option.setAttribute('aria-current', 'true');
+  else option.dataset.accountSwitch = account.id;
+  option.setAttribute('aria-label', account.active ? `${account.username}, sharing now` : `Switch to ${account.username}`);
+  option.disabled = accountBusy;
+  const name = document.createElement('span');
+  name.className = 'account-name';
+  name.textContent = account.username;
+  const state = document.createElement('span');
+  state.className = 'account-state';
+  state.textContent = account.active ? 'Active' : 'Switch';
+  option.append(accountAvatar(account), name, state);
+  item.append(option);
+  return item;
+}
+
+/** Experimental mirroring: what a non-active account is doing, from the worker's mirror status. */
+function mirrorStateText(mirrorState) {
+  switch (mirrorState?.state) {
+    case 'link': return ['Sharing through ChudPresence Link', 'is-mirrored'];
+    case 'active': return ['Also sharing', 'is-mirrored'];
+    case 'pending': return ['Starting to share…', 'is-mirrored'];
+    case 'rate-limited': return ['Waiting for Discord to allow updates', 'is-warning'];
+    case 'error': return [`Couldn't share${mirrorState.message ? `: ${mirrorState.message}` : ''}`, 'is-warning'];
+    case 'clearing': return ['Clearing shared activity…', ''];
+    default: return ['Saved', ''];
+  }
+}
+
+function settingsAccountRow(account, mirrorState) {
+  const item = document.createElement('li');
+  item.className = 'settings-account';
+  item.dataset.accountId = account.id;
+  const copy = document.createElement('span');
+  copy.className = 'setting-copy';
+  const name = document.createElement('strong');
+  name.textContent = account.username;
+  const state = document.createElement('small');
+  const [mirrorText, mirrorClass] = account.active
+    ? [mirrorState?.state === 'link' ? 'Active account · through ChudPresence Link' : 'Active account', '']
+    : mirrorStateText(mirrorState);
+  state.textContent = mirrorText;
+  state.title = mirrorText;
+  if (mirrorClass) state.classList.add(mirrorClass);
+  state.classList.toggle('is-active', account.active);
+  copy.append(name, state);
+  item.append(accountAvatar(account), copy);
+  if (!account.active) {
+    const use = document.createElement('button');
+    use.type = 'button';
+    use.className = 'small-action';
+    use.dataset.action = 'use';
+    use.dataset.accountSwitch = account.id;
+    use.textContent = 'Use';
+    use.setAttribute('aria-label', `Use ${account.username}`);
+    use.disabled = accountBusy;
+    item.append(use);
+  }
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'text-button account-remove';
+  remove.dataset.accountRemove = account.id;
+  remove.dataset.accountActive = String(account.active);
+  remove.textContent = 'Remove';
+  remove.setAttribute('aria-label', `Remove ${account.username} from ChudPresence`);
+  remove.disabled = accountBusy;
+  item.append(remove);
+  return item;
+}
+
+// Chromium arms a browser-close deletion for each sharing account, as for the
+// active one; nothing runs after a crash. Firefox has no such backup: it clears
+// every account as the sharing page is about to close, which a forced quit skips.
+function mirrorCloseNote(sharing) {
+  if (isFirefox) return 'Closing Firefox clears them too, unless it crashes or is forced to quit.';
+  if (sharing.some(account => account.backup !== true)) {
+    return 'If the browser closes, some may keep the last activity until Discord expires it.';
+  }
+  return 'Closing the browser clears them too, except after a crash.';
+}
+
+// linkIds: accounts ChudPresence Link publishes to through local Discord. With
+// an older Link (handoff false), local publishing pauses every other account.
+function mirrorSummary(accounts, active, mirror, local, handoff, linkIds) {
+  if (accounts.length < 2) return 'Add another Discord account to use this.';
+  if (!mirror.enabled) return 'Share your activity on every saved account, not just the active one.';
+  if ((local && !handoff) || mirror.suspended) return 'Paused while ChudPresence Link publishes through local Discord.';
+  if (!active) return 'Choose an active account to start sharing on all of them.';
+  const sharing = (Array.isArray(mirror.accounts) ? mirror.accounts : [])
+    .filter(account => account?.state === 'active' && !linkIds.has(account.id));
+  const throughLink = accounts.filter(account => !account.active && linkIds.has(account.id)).length;
+  const note = sharing.length ? ` ${mirrorCloseNote(sharing)}` : '';
+  const total = sharing.length + throughLink;
+  const linkNote = throughLink ? ` ${throughLink === total ? 'All' : throughLink} through ChudPresence Link.` : '';
+  return total
+    ? `Also sharing on ${total} other account${total === 1 ? '' : 's'}.${linkNote}${note}`
+    : `Your other accounts share when there is activity.${note || ` ${mirrorCloseNote(sharing)}`}`;
+}
+
+/** Accounts ChudPresence Link publishes to now, from the worker's Link status. */
+function linkAccountIds(delivery) {
+  const link = delivery?.link;
+  if (link?.transport !== 'local' || !Array.isArray(link.accounts)) return new Set();
+  return new Set(link.accounts.filter(account => typeof account?.id === 'string' && account.state !== 'blocked').map(account => account.id));
+}
+
+function setAccountMenuOpen(open) {
+  discordAccountMenu.hidden = !open;
+  if (discordAction.dataset.action === 'accounts') discordAction.setAttribute('aria-expanded', String(open));
+}
+
 function renderDiscord(delivery = {}) {
+  lastDelivery = delivery;
   const authenticated = (delivery.headlessAuthenticated ?? delivery.authenticated) === true;
   const local = delivery.link?.transport === 'local';
-  const buttonText = local ? authenticated ? 'Disconnect fallback' : 'Connect fallback' : authenticated ? 'Disconnect' : 'Connect';
-  for (const button of [discordAction, settingsDiscordAction]) {
-    button.dataset.action = authenticated ? 'disconnect' : 'connect';
-    const textNode = button.querySelector('span');
-    if (textNode) textNode.textContent = buttonText;
-    else button.textContent = buttonText;
+  const accounts = savedAccounts(delivery, authenticated);
+  const active = accounts.find(account => account.active) || null;
+  const mirror = delivery.mirror && typeof delivery.mirror === 'object' ? delivery.mirror : {};
+  const handoff = local && delivery.link?.accountHandoff === true;
+  const linkIds = linkAccountIds(delivery);
+  const mirrorStates = new Map((Array.isArray(mirror.accounts) ? mirror.accounts : [])
+    .filter(state => typeof state?.id === 'string')
+    .map(state => [state.id, mirror.enabled ? { state: String(state.state || ''), message: String(state.message || '') } : null]));
+  for (const id of linkIds) mirrorStates.set(id, { state: 'link', message: '' });
+  publishAllRow.hidden = accounts.length === 0;
+  publishAllSummary.textContent = mirrorSummary(accounts, active, mirror, local, handoff, linkIds);
+  // Rebuild account elements only on change, so the once-a-second refresh keeps
+  // focus and hover and does not reload profile pictures.
+  const signature = JSON.stringify([accounts, accountBusy, local, [...mirrorStates]]);
+  const accountsChanged = signature !== renderedAccounts;
+  renderedAccounts = signature;
+
+  if (accounts.length) {
+    // The chip names the publishing account and opens the account switcher.
+    discordAction.dataset.action = 'accounts';
+    discordAction.dataset.state = active ? 'active' : 'choose';
+    if (accountsChanged) {
+      const label = document.createElement('span');
+      label.textContent = active ? active.username : 'Choose account';
+      discordAction.replaceChildren(...(active ? [accountAvatar(active)] : []), label);
+    }
+    discordAction.setAttribute('aria-label', active
+      ? `Discord account: ${active.username}. Switch or add accounts.` : 'Choose a saved Discord account');
+    discordAction.setAttribute('aria-expanded', String(!discordAccountMenu.hidden));
+  } else {
+    discordAction.dataset.action = 'connect';
+    delete discordAction.dataset.state;
+    if (accountsChanged) {
+      const label = document.createElement('span');
+      label.textContent = local ? 'Connect fallback' : 'Connect';
+      discordAction.replaceChildren(label);
+    }
+    discordAction.removeAttribute('aria-label');
+    discordAction.removeAttribute('aria-expanded');
+    discordAccountMenu.hidden = true;
   }
-  document.getElementById('discord-title').textContent = local ? 'Local Discord connected' : authenticated ? 'Discord connected' : 'Connect Discord';
-  discordStatus.textContent = local ? 'Using ChudPresence Link' : authenticated ? 'Connected and ready to publish' : 'Not connected';
+  settingsDiscordAction.dataset.action = accounts.length ? 'add' : 'connect';
+  setButtonText(settingsDiscordAction, accounts.length ? 'Add account' : local ? 'Connect fallback' : 'Connect');
+  discordDisconnect.hidden = !active;
+  discordDisconnect.textContent = local ? 'Disconnect fallback' : 'Disconnect';
+  if (active) discordDisconnect.setAttribute('aria-label', `Disconnect ${active.username}`);
+  for (const button of [discordAction, settingsDiscordAction, discordAddAccount, discordDisconnect]) button.disabled = accountBusy;
+
+  document.getElementById('discord-title').textContent = local ? 'Local Discord connected'
+    : authenticated ? 'Discord connected' : accounts.length ? 'Choose a Discord account' : 'Connect Discord';
+  discordStatus.textContent = accountBusy ? discordStatus.textContent
+    : handoff && active ? `Sharing as ${active.username}${linkIds.has(active.id) ? ' through ChudPresence Link' : ''}`
+    : local ? `Using ChudPresence Link${active ? ` · fallback ${active.username}` : ''}`
+      : active ? `Sharing as ${active.username}` : accounts.length ? 'No account selected' : 'Not connected';
   document.getElementById('discord-dot').classList.toggle('on', delivery.available === true);
+
+  const notice = accountError || delivery.notice || '';
+  for (const element of accountNotices) {
+    element.textContent = notice;
+    element.hidden = !notice;
+    element.classList.toggle('is-error', Boolean(accountError));
+  }
+
+  if (!accountsChanged) return;
+  discordAccountList.replaceChildren(...accounts.map(accountRow));
+  settingsAccountList.replaceChildren(...accounts.map(account => settingsAccountRow(account, mirrorStates.get(account.id))));
+  settingsAccountList.hidden = accounts.length === 0;
 }
 
 function renderDashboard(state) {
@@ -282,12 +545,23 @@ function renderDashboard(state) {
   const playing = track?.playback ? track.playback.state === 'playing' : Boolean(track?.playing);
   const artist = track?.media?.artist || track?.media?.creator || track?.media?.series ||
     track?.artist || track?.album || '';
-  const artwork = typeof track?.artwork === 'string' ? track.artwork : track?.artwork?.large || '';
+  const reportedArtwork = typeof track?.artwork === 'string' ? track.artwork : track?.artwork?.large || '';
+  // A report without artwork reaches Discord with the Activity's logo, so the
+  // preview shows that logo too. Logos are square.
+  const logoArtwork = reportedArtwork ? '' : state.finalPresenceIntent?.assets?.largeImage || '';
+  const shownArtwork = reportedArtwork || logoArtwork;
+  const artwork = shownArtwork === failedArtwork ? '' : shownArtwork;
   const active = enabled && Boolean(title);
+  const music = Boolean(title) && isMusicTrack(state);
+  const album = music ? albumText(track, title, artist || source) : '';
 
   document.body.dataset.enabled = String(enabled);
   document.getElementById('brand-status').textContent = !enabled ? 'Activity paused' : active ? `${source} active` : 'Ready to share';
-  document.getElementById('extension-dot').classList.toggle('on', enabled);
+  // On air: sharing through Discord. Preview: detecting locally with no Discord connection yet.
+  const air = !enabled ? 'off' : state.delivery?.available === true ? 'on' : 'preview';
+  document.body.dataset.air = air;
+  quickEnabled.checked = enabled;
+  document.getElementById('quick-enabled-label').textContent = { off: 'Off air', on: 'On air', preview: 'Preview' }[air];
   setSafeIcon(activeServiceIcon, sourceIcon(track));
   presenceState.classList.toggle('active', active);
   presenceState.replaceChildren(document.createElement('i'), active ? 'Active' : enabled ? 'Waiting' : 'Paused');
@@ -297,11 +571,17 @@ function renderDashboard(state) {
     titleEl.textContent = title;
     artistEl.textContent = artist || source;
     if (artwork) {
-      artEl.src = artwork;
+      if (artEl.getAttribute('src') !== artwork) {
+        artEl.src = artwork;
+        artGlow.src = artwork;
+      }
+      stage.dataset.art = artworkShape(state.finalPresenceIntent?.type, logoArtwork ? 'square' : '');
       artEl.hidden = false;
+      artGlow.hidden = !enabled;
       artFallback.hidden = true;
     } else {
       artEl.hidden = true;
+      artGlow.hidden = true;
       artFallback.hidden = false;
     }
   } else {
@@ -309,17 +589,37 @@ function renderDashboard(state) {
     titleEl.textContent = enabled ? 'Open a supported streaming site' : 'ChudPresence is turned off';
     artistEl.textContent = enabled ? 'Your activity preview will appear here.' : 'Enable it in Settings when you are ready.';
     artEl.removeAttribute('src');
+    artGlow.removeAttribute('src');
     artEl.hidden = true;
+    artGlow.hidden = true;
     artFallback.hidden = false;
   }
+  albumEl.textContent = album;
+  albumEl.title = album;
+  albumLine.hidden = !album;
+  stage.dataset.media = music ? 'music' : 'other';
+  renderProgress(track, active, playing);
+  renderLiveActivityTile(active ? track?.activityId : '');
 
   const showPauseMark = showYouTubeMusicPauseMark(track, title);
   document.getElementById('pause-mark').hidden = !showPauseMark;
-  document.getElementById('service-mark').hidden = showPauseMark;
+  document.getElementById('service-mark').hidden = showPauseMark || !title;
+  stage.dataset.state = active ? playing ? 'active' : 'held' : enabled ? 'waiting' : 'paused';
+  if (!title || !artwork) stage.dataset.art = title ? 'missing' : 'none';
 
   titleEl.title = titleEl.textContent;
   artistEl.title = artistEl.textContent;
-  hintEl.textContent = state.delivery?.message || (state.delivery?.authenticated ? 'Ready to share activity.' : 'Share what you are watching or listening to.');
+  // Keep an account change's progress text until it finishes.
+  if (!accountBusy) {
+    const mirror = state.delivery?.mirror;
+    // Other saved accounts sharing now, directly or through ChudPresence Link.
+    const linkIds = linkAccountIds(state.delivery);
+    const others = savedAccounts(state.delivery || {}, true).filter(account => !account.active);
+    const mirrored = others.filter(account => linkIds.has(account.id) || (mirror?.enabled === true && Array.isArray(mirror.accounts) &&
+      mirror.accounts.some(entry => entry?.id === account.id && entry.state === 'active'))).length;
+    hintEl.textContent = (state.delivery?.message || (state.delivery?.authenticated ? 'Ready to share activity.' : 'Share what you are watching or listening to.')) +
+      (mirrored ? ` Also on ${mirrored} other account${mirrored === 1 ? '' : 's'}.` : '');
+  }
   renderDiscord(state.delivery);
   if (state.delivery?.link) linkPanel.render(state.delivery.link);
   renderLocalDiagnostics(state);
@@ -388,39 +688,33 @@ function setSaveFeedback(kind, message) {
   }
 }
 
-function restoreActivityControl(id, preferenceName, fallbackValue) {
+/** `key` is `enabled` for the card's switch, or an option key such as `preference:showPaused`. */
+function restoreActivityControl(id, key, fallbackValue) {
   const input = [...document.querySelectorAll('#activity-settings input, #activity-settings select')]
     .find((control) => control.dataset.activityId === id &&
-      (preferenceName === 'enabled'
-        ? control.dataset.activityEnabled === id
-        : control.dataset.activityPreference === preferenceName));
+      (key === 'enabled' ? control.dataset.activityEnabled === id : activityOptionKey(control) === key));
   if (!input) return;
-  if (input.type === 'checkbox') input.checked = Boolean(fallbackValue);
-  else input.value = String(fallbackValue);
+  if (key === 'enabled') input.checked = Boolean(fallbackValue);
+  else writeActivityOption(input, fallbackValue);
   input.disabled = false;
 }
 
-async function updateActivityPreference(input) {
-  const { activityId, activityPreference } = input.dataset;
-  const value = input.type === 'checkbox' ? input.checked : input.value;
-  const previous = installedActivity(activityId)?.preferences?.[activityPreference] ??
-    DEFAULT_ACTIVITY_PREFERENCES[activityPreference];
+/** Save a built-in presence option or one of the Activity's own settings. */
+async function updateActivityOption(input) {
+  const option = readActivityOption(input);
+  if (!option) return;
+  const { activityId, value } = option;
+  const key = activityOptionKey(option);
+  const previous = activityOptionValue(installedActivity(activityId), option);
   input.disabled = true;
   try {
-    await activityMessage({
-      type: 'ACTIVITY_SET_PREFERENCES',
-      id: activityId,
-      preferences: { [activityPreference]: value },
-    });
+    await activityMessage(activityOptionMessage(option));
   } catch (error) {
     const refreshed = await refreshInstalledActivities(activityId).then(() => true, () => false);
     const current = refreshed ? installedActivity(activityId) : null;
-    const authoritative = current
-      ? current.preferences?.[activityPreference] ?? DEFAULT_ACTIVITY_PREFERENCES[activityPreference]
-      : previous;
-    restoreActivityControl(activityId, activityPreference, authoritative);
+    restoreActivityControl(activityId, key, current ? activityOptionValue(current, option) : previous);
     await refresh();
-    setSaveFeedback('error', error.message || 'Could not save Activity preferences.');
+    setSaveFeedback('error', error.message || 'Could not save this setting.');
     return;
   }
 
@@ -429,7 +723,7 @@ async function updateActivityPreference(input) {
     await refreshInstalledActivities(activityId);
   } catch (error) {
     refreshError = error;
-    restoreActivityControl(activityId, activityPreference, value);
+    restoreActivityControl(activityId, key, value);
   }
   await refresh();
   if (refreshError) setSaveFeedback('error', `Saved, but Activity state could not refresh: ${refreshError.message}`);
@@ -472,25 +766,56 @@ async function saveSettings() {
   setSaveFeedback('saved', 'Saved');
 }
 
-async function updateDiscord(event) {
-  const button = event.currentTarget;
-  const otherButton = button === discordAction ? settingsDiscordAction : discordAction;
-  button.disabled = true;
-  otherButton.disabled = true;
-  discordStatus.textContent = button.dataset.action === 'disconnect' ? 'Disconnecting…' : 'Waiting for Discord…';
+/** Connect, switch, or remove a Discord account. One account change runs at a time. */
+async function updateDiscordAccount(message, pendingText) {
+  if (accountBusy) return;
+  accountBusy = true;
+  accountError = '';
+  discordStatus.textContent = pendingText;
+  hintEl.textContent = pendingText;
+  renderDiscord(lastDelivery);
   try {
-    const type = button.dataset.action === 'disconnect' ? 'DISCONNECT_DISCORD' : 'CONNECT_DISCORD';
-    const result = await chrome.runtime.sendMessage({ type });
+    const result = await chrome.runtime.sendMessage(message);
     if (!result?.ok) throw new Error(result?.error || 'Could not update the Discord connection.');
+    accountBusy = false;
+    setAccountMenuOpen(false);
     renderDiscord({ ...(result.delivery || {}), authenticated: result.setup?.authenticated });
     await refresh();
   } catch (error) {
-    discordStatus.textContent = error.message || 'Could not update the Discord connection.';
-    hintEl.textContent = discordStatus.textContent;
-  } finally {
-    button.disabled = false;
-    otherButton.disabled = false;
+    accountBusy = false;
+    accountError = error.message || 'Could not update the Discord connection.';
+    hintEl.textContent = accountError;
+    renderDiscord(lastDelivery);
   }
+}
+
+function connectDiscordAccount() {
+  return updateDiscordAccount({ type: 'CONNECT_DISCORD' }, 'Waiting for Discord…');
+}
+
+function accountName(accountId) {
+  return savedAccounts(lastDelivery, true).find(account => account.id === accountId)?.username || 'that account';
+}
+
+function switchDiscordAccount(accountId) {
+  return updateDiscordAccount({ type: 'SWITCH_DISCORD_ACCOUNT', accountId }, `Switching to ${accountName(accountId)}…`);
+}
+
+function removeDiscordAccount(button) {
+  const accountId = button.dataset.accountRemove;
+  // Removing the active account is a disconnect: its presence is cleared first.
+  if (button.dataset.accountActive === 'true' || !accountId) {
+    return updateDiscordAccount({ type: 'DISCONNECT_DISCORD' }, 'Disconnecting…');
+  }
+  return updateDiscordAccount({ type: 'REMOVE_DISCORD_ACCOUNT', accountId }, `Removing ${accountName(accountId)}…`);
+}
+
+/** Account rows are rebuilt on change, so their buttons are handled by delegation. */
+function handleAccountListClick(event) {
+  const button = event.target?.closest?.('button');
+  if (!button || button.disabled) return;
+  if (button.dataset.accountSwitch) return switchDiscordAccount(button.dataset.accountSwitch);
+  if ('accountRemove' in button.dataset) return removeDiscordAccount(button);
 }
 
 activityTab.addEventListener('click', () => showView('activity'));
@@ -498,6 +823,8 @@ linkTab.addEventListener('click', () => { showView('link'); void linkPanel.refre
 document.getElementById('show-activity').addEventListener('click', () => showView('activity'));
 settingsTab.addEventListener('click', () => {
   showView('settings');
+  // Settings is not polled: pick up current account and mirror state on opening.
+  void refresh();
   refreshInstalledActivities().catch((error) => {
     setSaveFeedback('error', error.message || 'Could not refresh installed Activities.');
   });
@@ -515,10 +842,15 @@ form.addEventListener('change', (event) => {
   if (event.target.dataset.activityEnabled) {
     return updateActivityEnabled(event.target);
   }
-  if (event.target.dataset.activityPreference) {
-    return updateActivityPreference(event.target);
+  if (activityOptionKey(event.target)) {
+    return updateActivityOption(event.target);
   }
   if (!event.target.name) return;
+  // Settings is not polled, so show the experimental toggle's effect right away;
+  // the worker's mirror status replaces this on the next refresh.
+  if (event.target.name === 'publishToAllAccounts') {
+    renderDiscord({ ...lastDelivery, mirror: { ...(lastDelivery.mirror || {}), enabled: event.target.checked === true } });
+  }
   return saveSettings().catch(() => {
     saveStatus.classList.remove('saved');
     saveStatus.textContent = 'Could not save';
@@ -530,11 +862,43 @@ document.getElementById('reset').addEventListener('click', () => {
   saveSettings().catch(() => { saveStatus.textContent = 'Could not restore defaults'; });
 });
 
-discordAction.addEventListener('click', updateDiscord);
-settingsDiscordAction.addEventListener('click', updateDiscord);
+discordAction.addEventListener('click', () => {
+  if (discordAction.dataset.action !== 'accounts') return connectDiscordAccount();
+  accountError = '';
+  setAccountMenuOpen(discordAccountMenu.hidden);
+  renderDiscord(lastDelivery);
+});
+settingsDiscordAction.addEventListener('click', connectDiscordAccount);
+discordAddAccount.addEventListener('click', connectDiscordAccount);
+discordDisconnect.addEventListener('click', () => updateDiscordAccount({ type: 'DISCONNECT_DISCORD' }, 'Disconnecting…'));
+discordAccountList.addEventListener('click', handleAccountListClick);
+settingsAccountList.addEventListener('click', handleAccountListClick);
+discordAccountMenu.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  setAccountMenuOpen(false);
+  discordAction.focus();
+});
 artEl.addEventListener('error', () => {
+  failedArtwork = artEl.getAttribute('src') || '';
   artEl.hidden = true;
+  artGlow.hidden = true;
   artFallback.hidden = false;
+  stage.dataset.art = 'missing';
+});
+artEl.addEventListener('load', () => {
+  if (!artEl.hidden) stage.dataset.art = artworkShape();
+});
+artGlow.addEventListener('error', () => { artGlow.hidden = true; });
+// The app bar switch mirrors the Enable ChudPresence setting and saves through the same form.
+quickEnabled.addEventListener('change', () => {
+  const input = form.elements.namedItem('enabled');
+  if (!input || !formHasLoaded) { quickEnabled.checked = document.body.dataset.enabled !== 'false'; return; }
+  input.checked = quickEnabled.checked;
+  return saveSettings().then(refresh, () => {
+    saveStatus.classList.remove('saved');
+    saveStatus.textContent = 'Could not save';
+    return refresh();
+  });
 });
 activeServiceIcon.addEventListener('error', () => {
   if (activeServiceIcon.getAttribute('src') !== 'icons/icon32.png') activeServiceIcon.src = 'icons/icon32.png';

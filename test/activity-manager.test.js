@@ -46,6 +46,45 @@ test('exposes Activity status labels with installed metadata', async () => {
   assert.equal(installed[0].preferences.statusDisplay, 'artist');
 });
 
+test('catalog and bundled Activities give the presence a public logo; local packages do not', async () => {
+  const revision = 'b'.repeat(40);
+  const record = (id, source, icon = 'iVBORw0KGgo=') => ({
+    metadata: { ...metadata, id, ...(icon ? { icon: 'icon.png' } : {}) }, code: 'void 0;', enabled: true, source,
+    ...(icon ? { icon } : {}),
+  });
+  const api = createApi({ stored: {
+    netflix: record('netflix', { type: 'repository', repository: 'ChudForks/ChudPresence-Activities', revision, iconSha256: 'c'.repeat(64) }),
+    google: record('google', { type: 'repository', repository: 'ChudForks/ChudPresence-Activities-V2', revision, iconSha256: 'c'.repeat(64) }),
+    youtube: record('youtube', { type: 'bundled' }),
+    sideloaded: record('sideloaded', { type: 'local' }),
+    iconless: record('iconless', { type: 'repository', repository: 'ChudForks/ChudPresence-Activities', revision }, null),
+    unknown: record('unknown', { type: 'repository', repository: 'Someone/Elsewhere', revision, iconSha256: 'c'.repeat(64) }),
+  } });
+  const manager = new ActivityManager({ api });
+  await manager.load();
+  assert.equal(manager.presenceLogoFor('netflix'),
+    `https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/${revision}/activities/netflix/icon.png`);
+  assert.equal(manager.presenceLogoFor('google'),
+    `https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities-V2/${revision}/activities/google/icon.png`);
+  assert.equal(manager.presenceLogoFor('youtube'),
+    'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/main/activities/youtube/icon.png');
+  for (const id of ['sideloaded', 'iconless', 'unknown', 'missing']) assert.equal(manager.presenceLogoFor(id), '', id);
+});
+
+test('a logo the Activity declares wins, and works for local packages too', async () => {
+  const logo = 'https://assets.nflxext.com/en_us/layout/ecweb/netflix-app-icon_152.jpg';
+  const declared = { ...metadata, presence: { kind: 'video', logo } };
+  const api = createApi({ stored: {
+    local: { metadata: { ...declared, id: 'local' }, code: 'void 0;', enabled: true, source: { type: 'local' } },
+    catalog: { metadata: { ...declared, id: 'catalog', icon: 'icon.png' }, code: 'void 0;', enabled: true, icon: 'iVBORw0KGgo=',
+      source: { type: 'repository', repository: 'ChudForks/ChudPresence-Activities', revision: 'b'.repeat(40), iconSha256: 'c'.repeat(64) } },
+  } });
+  const manager = new ActivityManager({ api });
+  await manager.load();
+  assert.equal(manager.presenceLogoFor('local'), logo);
+  assert.equal(manager.presenceLogoFor('catalog'), logo, 'the declared logo comes before the catalog icon');
+});
+
 test('reports unavailable Chromium userScripts.execute as a settings issue during install', async () => {
   const manager = new ActivityManager({ api: createApi() });
   await assert.rejects(manager.install({ metadata, source: 'ChudPresence.report({ kind: "video", media: { title: "x" } });' }),
@@ -268,6 +307,175 @@ test('updating a disabled Activity preserves its settings without registering or
   assert.equal(manager.activityDiagnostics.get('sample-activity')?.lastError, undefined);
 });
 
+test('an update that drops an Activity’s own artwork setting keeps a switched-off choice in the presence option', async () => {
+  const artwork = { id: 'showArtwork', type: 'boolean', label: 'Show artwork', default: true };
+  const order = { id: 'displayOrder', type: 'select', label: 'Display order', default: 'series',
+    options: [{ label: 'Series', value: 'series' }, { label: 'Episode', value: 'episode' }] };
+  const update = async (previous) => {
+    const api = createApi({ stored: {
+      'sample-activity': { metadata: { ...metadata, settings: previous.settings }, code: 'void 0;', enabled: false, capability,
+        preferences: previous.preferences, settingValues: previous.settingValues },
+    } });
+    const manager = new ActivityManager({ api });
+    await manager.install({ metadata: { ...metadata, settings: [order], version: '1.1.0' }, source: 'void 1;' });
+    return manager.get('sample-activity');
+  };
+
+  const switchedOff = await update({ settings: [order, artwork], settingValues: { displayOrder: 'episode', showArtwork: false } });
+  assert.equal(switchedOff.preferences.showArtwork, false);
+  assert.deepEqual(switchedOff.settingValues, { displayOrder: 'episode' });
+
+  const defaultOff = await update({ settings: [{ ...artwork, default: false }], settingValues: {} });
+  assert.equal(defaultOff.preferences.showArtwork, false, 'a setting that was off by default carries over too');
+
+  const leftOn = await update({ settings: [artwork], settingValues: { showArtwork: true }, preferences: { showButtons: false } });
+  assert.equal(leftOn.preferences.showArtwork, true);
+  assert.equal(leftOn.preferences.showButtons, false);
+
+  const neverDeclared = await update({ settings: [], settingValues: { showArtwork: false } });
+  assert.equal(neverDeclared.preferences.showArtwork, true, 'only a declared setting carries over');
+});
+
+test('packages that require 2.2.0 cannot declare settings named like presence options, while stored ones keep loading', async () => {
+  const current = { ...metadata, minExtensionVersion: '2.2.0' };
+  const repeated = { ...current, settings: [{ id: 'showArtwork', type: 'boolean', label: 'Show artwork', default: true }] };
+  const manager = new ActivityManager({ api: createApi() });
+  await assert.rejects(manager.install({ metadata: repeated, source: 'void 0;' }),
+    /Activity setting showArtwork repeats a presence option ChudPresence already shows for every Activity/);
+  for (const id of ['showPaused', 'statusDisplay', 'showTimestamps', 'showButtons']) {
+    const setting = id === 'statusDisplay'
+      ? { id, type: 'select', label: 'Status', default: 'app', options: [{ label: 'App', value: 'app' }] }
+      : { id, type: 'boolean', label: 'Repeated', default: true };
+    await assert.rejects(manager.install({ metadata: { ...current, settings: [setting] }, source: 'void 0;' }),
+      new RegExp(`Activity setting ${id} repeats`));
+  }
+
+  const calls = [];
+  const userScripts = {
+    async execute() { return []; },
+    async getScripts() { return []; },
+    async configureWorld() {},
+    async register() { calls.push('register'); },
+  };
+  const api = createApi({ stored: {
+    'sample-activity': { metadata: repeated, code: 'void 0;', enabled: true, capability, settingValues: { showArtwork: false } },
+  }, userScripts });
+  api.runtime.getManifest = () => ({ version: '2.2.0' });
+  const stored = new ActivityManager({ api });
+  assert.deepEqual(await stored.restoreAll(), { restored: 1, permissionMissing: false });
+  assert.deepEqual(calls, ['register']);
+  const [listed] = await stored.listInstalled();
+  assert.equal(listed.error, '');
+  assert.deepEqual(listed.settingValues, { showArtwork: false });
+  assert.equal(listed.legacySettings, undefined, 'only packages for older versions fold their switch');
+});
+
+function legacyUserScripts() {
+  return {
+    async execute() { return []; },
+    async getScripts() { return []; },
+    async configureWorld() {},
+    async register() {},
+    async update() {},
+  };
+}
+
+// Runs as 2.2.0, so packages for 2.0.5 register.
+function legacyApi(options = {}) {
+  const api = createApi({ userScripts: legacyUserScripts(), ...options });
+  api.runtime.getManifest = () => ({ version: '2.2.0' });
+  return api;
+}
+
+test('Activities written before 2.2.0 install with their own on/off switch folded into the presence option', async () => {
+  const artwork = { id: 'showArtwork', type: 'boolean', label: 'Show artwork', default: true };
+  const order = { id: 'displayOrder', type: 'select', label: 'Display order', default: 'series',
+    options: [{ label: 'Series', value: 'series' }, { label: 'Episode', value: 'episode' }] };
+  for (const legacy of [metadata, { ...metadata, minExtensionVersion: '2.0.5' }, { ...metadata, minExtensionVersion: '2.2.0-beta.1' }]) {
+    const manager = new ActivityManager({ api: legacyApi() });
+    await manager.install({ metadata: { ...legacy, settings: [order, artwork] }, source: 'void 0;' });
+    const [listed] = await manager.listInstalled();
+    assert.deepEqual(listed.settings.map((setting) => setting.id), ['displayOrder'], 'the panel shows the presence option alone');
+    assert.deepEqual(listed.legacySettings, [{ id: 'showArtwork', label: 'Show artwork' }]);
+    assert.deepEqual(listed.settingValues, { displayOrder: 'series' });
+    assert.equal(listed.preferences.showArtwork, true);
+    assert.deepEqual(manager.settingsFor('sample-activity'), { displayOrder: 'series', showArtwork: true },
+      'the Activity code still reads its own setting');
+  }
+
+  const offByDefault = new ActivityManager({ api: legacyApi() });
+  await offByDefault.install({ metadata: { ...metadata, settings: [{ ...artwork, default: false }] }, source: 'void 0;' });
+  assert.equal(offByDefault.preferencesFor('sample-activity').showArtwork, false, 'a switch that was off by default stays off');
+  assert.equal(offByDefault.settingsFor('sample-activity').showArtwork, false);
+
+  // Only boolean switches for on/off options fold. Anything else still cannot repeat a presence option.
+  const refused = new ActivityManager({ api: legacyApi() });
+  for (const setting of [
+    { id: 'statusDisplay', type: 'select', label: 'Status', default: 'app', options: [{ label: 'App', value: 'app' }] },
+    { id: 'alternativeDisplay', type: 'boolean', label: 'Alternative', default: false },
+    { id: 'showArtwork', type: 'select', label: 'Artwork', default: 'on', options: [{ label: 'On', value: 'on' }] },
+  ]) {
+    await assert.rejects(refused.install({ metadata: { ...metadata, settings: [setting] }, source: 'void 0;' }),
+      new RegExp(`Activity setting ${setting.id} repeats`));
+  }
+});
+
+test('a stored legacy Activity keeps a switched-off own switch, then both stay in step until an update drops it', async () => {
+  const artwork = { id: 'showArtwork', type: 'boolean', label: 'Show artwork', default: true };
+  const order = { id: 'displayOrder', type: 'select', label: 'Display order', default: 'series',
+    options: [{ label: 'Series', value: 'series' }, { label: 'Episode', value: 'episode' }] };
+  const legacy = { ...metadata, minExtensionVersion: '2.0.5', settings: [order, artwork] };
+  const api = legacyApi({ stored: {
+    'sample-activity': { metadata: legacy, code: 'void 0;', enabled: true, capability,
+      preferences: { showArtwork: true, showButtons: false }, settingValues: { displayOrder: 'episode', showArtwork: false } },
+  } });
+  const manager = new ActivityManager({ api });
+  assert.deepEqual(await manager.restoreAll(), { restored: 1, permissionMissing: false });
+  let [listed] = await manager.listInstalled();
+  assert.equal(listed.preferences.showArtwork, false, 'the Activity kept its artwork hidden, so the presence option does too');
+  assert.equal(listed.preferences.showButtons, false);
+  assert.deepEqual(listed.settingValues, { displayOrder: 'episode' });
+  assert.deepEqual(manager.settingsFor('sample-activity'), { displayOrder: 'episode', showArtwork: false });
+
+  const messages = [];
+  manager.activityPorts.set('sample-activity', new Map([[{ postMessage: (message) => messages.push(message) }, {}]]));
+  await manager.setPreferences('sample-activity', { showArtwork: true });
+  assert.deepEqual(manager.settingsFor('sample-activity'), { displayOrder: 'episode', showArtwork: true });
+  assert.deepEqual(messages.map(({ type, settingId, value }) => [type, settingId, value]),
+    [['CHUDPRESENCE_ACTIVITY_SETTINGS_CHANGED', 'showArtwork', true]], 'the running Activity hears its switch change');
+  const saved = api.__storageData.installedActivities['sample-activity'];
+  assert.equal(saved.preferences.showArtwork, true);
+  assert.equal(saved.settingValues.showArtwork, true, 'the stored switch is written with the option');
+
+  await manager.setPreferences('sample-activity', { showButtons: true, statusDisplay: 'track' });
+  assert.equal(messages.length, 1, 'options without a folded switch send no setting change');
+
+  // Something that still saves the old switch directly saves the presence option.
+  const direct = await manager.setActivitySetting('sample-activity', 'showArtwork', false);
+  assert.equal(direct.value, false);
+  assert.equal(manager.preferencesFor('sample-activity').showArtwork, false);
+  await assert.rejects(manager.setActivitySetting('sample-activity', 'showArtwork', 'no'), /Value for Activity setting showArtwork is invalid/);
+  await manager.setPreferences('sample-activity', { showArtwork: true });
+
+  // The update from the next catalog drops the switch. Turned back on, the option stays on.
+  await manager.install({ metadata: { ...metadata, version: '1.1.0', settings: [order] }, source: 'void 1;' });
+  [listed] = await manager.listInstalled();
+  assert.equal(listed.preferences.showArtwork, true);
+  assert.equal(listed.legacySettings, undefined);
+  assert.deepEqual(manager.settingsFor('sample-activity'), { displayOrder: 'episode' });
+});
+
+test('an unchanged stored legacy Activity folds the same way on every load', async () => {
+  const legacy = { ...metadata, settings: [{ id: 'showArtwork', type: 'boolean', label: 'Show artwork', default: true }] };
+  const stored = { metadata: legacy, code: 'void 0;', enabled: false, capability, settingValues: { showArtwork: false } };
+  for (let load = 0; load < 2; load += 1) {
+    const manager = new ActivityManager({ api: createApi({ stored: { 'sample-activity': structuredClone(stored) } }) });
+    await manager.load();
+    assert.equal(manager.preferencesFor('sample-activity').showArtwork, false);
+    assert.equal(manager.settingsFor('sample-activity').showArtwork, false);
+  }
+});
+
 test('a failed disabled Activity update does not register its previous version during rollback', async () => {
   const calls = [];
   const api = createApi({ stored: {
@@ -289,4 +497,47 @@ test('a failed disabled Activity update does not register its previous version d
   assert.equal(previous.metadata.version, '1.0.0');
   assert.equal(previous.enabled, false);
   assert.deepEqual(calls, []);
+});
+
+test('an Activity built for a later version installs, says what it lacks, and keeps the rest for an update', async () => {
+  const later = {
+    ...metadata, minExtensionVersion: '2.2.0', recommendedExtensionVersion: '2.3.0',
+    optionalFeatures: [{ name: 'Chapter list', description: 'Lists chapters in the settings.', minExtensionVersion: '2.3.0' }],
+    // chapterList stands for a settings option ChudPresence 2.3.0 adds.
+    settingsUi: { statusLabels: { app: 'Site' }, chapterList: { label: 'Chapters' } },
+  };
+  const userScripts = {
+    async execute() { return []; }, async getScripts() { return []; }, async configureWorld() {},
+    async register() {}, async update() {}, async unregister() {},
+  };
+  const api = createApi({ stored: { 'sample-activity': { metadata, code: 'void 0;', enabled: false, capability } }, userScripts });
+  const at = (version) => {
+    api.runtime = { getManifest() { return { version }; } };
+    return new ActivityManager({ api });
+  };
+
+  await at('2.2.0').install({ metadata: { ...later, version: '1.1.0' }, source: 'void 1;' });
+  const [summary] = await at('2.2.0').listInstalled();
+  assert.equal(summary.compatibilityStatus, '');
+  assert.equal(summary.minExtensionVersion, '2.2.0');
+  assert.equal(summary.recommendedExtensionVersion, '2.3.0');
+  assert.deepEqual(summary.missingFeatures, {
+    recommendedVersion: '2.3.0',
+    features: [{ name: 'Chapter list', description: 'Lists chapters in the settings.', minExtensionVersion: '2.3.0' }],
+  });
+  assert.deepEqual(summary.ignoredFields, ['settingsUi.chapterList']);
+  assert.deepEqual(summary.settingsUi, later.settingsUi);
+
+  // Restoring keeps the later field in storage, so the update that knows it uses it.
+  await at('2.2.0').restoreAll();
+  assert.deepEqual(api.__storageData.installedActivities['sample-activity'].metadata.settingsUi, later.settingsUi);
+  const [updated] = await at('2.3.0').listInstalled();
+  assert.equal(updated.missingFeatures, null);
+  assert.equal(updated.compatibilityStatus, '');
+
+  // Below its minimum the Activity is refused rather than run without features.
+  const [old] = await at('2.1.3').listInstalled();
+  assert.equal(old.compatibilityStatus, 'Requires ChudPresence v2.2.0 or newer');
+  assert.equal(old.status, 'incompatible');
+  assert.equal(old.missingFeatures, null);
 });

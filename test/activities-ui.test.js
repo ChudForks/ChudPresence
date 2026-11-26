@@ -16,7 +16,7 @@ test('Activity Library exposes the four library views and local package loading'
 test('Activity Library provides a selectable list and responsive details inspector', async () => {
   const [html, css] = await Promise.all([
     readExtensionFile('activities.html'),
-    readExtensionFile('activities.css'),
+    readExtensionFile('library.css'),
   ]);
   assert.match(html, /<aside\b[^>]*id="activity-inspector"/);
   for (const id of ['inspector-title', 'inspector-content', 'inspector-close']) {

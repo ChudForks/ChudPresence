@@ -119,6 +119,43 @@ test('host enforces session, inactivity, source, and snapshot limits and disconn
   assert.equal(host.ports.length, 2);
 });
 
+test('inactivity is reported as expiry, not an error, and the next update with source starts a fresh worker', () => {
+  const host = hostHarness();
+  host.receive({ type: 'update', key: 'idle', source: 'guest source', snapshot: snapshot('first') });
+  const worker = host.workers[0];
+  worker.emit({ type: 'updated', key: 'idle', turnId: worker.messages[0].turnId });
+  host.runTimers(120000);
+  assert.equal(worker.terminated, true);
+  assert.deepEqual({ ...host.ports[0].messages.at(-1) }, { type: 'expired', key: 'idle' });
+  assert.equal(host.ports[0].messages.some(message => message.type === 'error'), false);
+  assert.equal(host.timers.size, 0);
+  // Nothing from the expired worker reaches the service worker afterwards.
+  worker.emit({ type: 'request', key: 'idle', requestId: 1, operation: 'presence.report', payload: { report: {} } });
+  assert.equal(host.ports[0].messages.some(message => message.type === 'request'), false);
+  host.receive({ type: 'update', key: 'restarted', source: 'guest source', snapshot: snapshot('second') });
+  assert.equal(host.workers.length, 2);
+  assert.equal(host.workers[1].messages[0].type, 'init');
+  assert.equal(host.workers[1].messages[0].source, 'guest source');
+});
+
+test('execution, resource, and invalid-message failures are still reported as errors', () => {
+  const failures = [
+    worker => worker.emit({ type: 'error', key: 'session' }),
+    worker => worker.listeners.error({ preventDefault() {} }),
+    worker => worker.listeners.messageerror(),
+    worker => worker.emit({ type: 'unknown', key: 'other' }),
+  ];
+  for (const fail of failures) {
+    const host = hostHarness();
+    host.receive({ type: 'update', key: 'session', source: '', snapshot: snapshot('first') });
+    fail(host.workers[0]);
+    assert.equal(host.workers[0].terminated, true);
+    assert.equal(host.ports[0].messages.at(-1).type, 'error');
+    assert.equal(host.ports[0].messages.some(message => message.type === 'expired'), false);
+    assert.equal(host.timers.size, 0);
+  }
+});
+
 function workerHarness() {
   const messages = [];
   const updates = [];

@@ -7,6 +7,7 @@ function fixture() {
   const sent = [];
   const requests = [];
   const failures = [];
+  const expiries = [];
   const leases = new Set();
   const port = { name: 'chudpresence-v2-host', sender: { url },
     postMessage(message) { sent.push(message); },
@@ -17,9 +18,10 @@ function fixture() {
     async releaseDocument(key) { leases.delete(key); },
     async onRequest(session, operation, payload) { requests.push({ session, operation, payload }); return { ok: true, data: { value: 'scoped' } }; },
     async onFailure(session, message) { failures.push({ session, message }); },
+    async onExpire(session) { expiries.push(session); },
   });
   assert.equal(client.connect(port), true);
-  return { client, port, sent, requests, failures, leases };
+  return { client, port, sent, requests, failures, expiries, leases };
 }
 const update = (overrides = {}) => ({
   identity: { type: 'CHUDPRESENCE_ACTIVITY_REQUEST', activityId: 'sample-v2', activityVersion: '1.0.0', capability: 'a'.repeat(64), apiVersion: 2 },
@@ -95,11 +97,38 @@ test('oversized snapshots and more than sixteen live contexts are rejected befor
   await assert.rejects(client.update(update({ sender: { ...update().sender, documentId: 'doc-over-limit' } })), /session limit/);
 });
 
+test('idle expiry stops the session without blocking its context, and the next update resends the source', async () => {
+  const { client, port, sent, requests, failures, expiries, leases } = fixture();
+  await client.update(update());
+  const firstKey = sent[0].key;
+  await client.receive(port, { type: 'expired', key: firstKey });
+  assert.equal(expiries.length, 1);
+  assert.equal(expiries[0].sender.documentId, 'doc-7');
+  assert.equal(failures.length, 0);
+  assert.equal(client.failedContexts.size, 0);
+  assert.equal(client.sessions.size, 0);
+  assert.equal(leases.size, 0);
+  assert.deepEqual(sent.at(-1), { type: 'stop', key: firstKey });
+  // A late request from the expired worker cannot reach the broker.
+  await client.receive(port, { type: 'request', key: firstKey, requestId: 1, operation: 'presence.report', payload: { report: {} } });
+  await client.receive(port, { type: 'expired', key: firstKey });
+  assert.equal(requests.length, 0);
+  assert.equal(expiries.length, 1);
+  await client.update(update());
+  const restarted = sent.at(-1);
+  assert.equal(restarted.type, 'update');
+  assert.notEqual(restarted.key, firstKey);
+  assert.equal(restarted.source, update().source);
+  assert.equal(client.sessions.size, 1);
+  assert.equal(leases.size, 1);
+});
+
 test('execution failures stop automatic restart until explicit activity reload', async () => {
-  const { client, port, sent, failures } = fixture();
+  const { client, port, sent, failures, expiries } = fixture();
   await client.update(update());
   await client.receive(port, { type: 'error', key: sent[0].key, message: 'Execution failed.' });
   assert.equal(failures.length, 1);
+  assert.equal(expiries.length, 0);
   await assert.rejects(client.update(update()), /Reload the Activity/);
   assert.equal(client.sessions.size, 0);
   client.stopActivity('sample-v2');

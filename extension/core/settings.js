@@ -3,6 +3,8 @@ import { DISCORD_CLIENT_ID } from '../config.js';
 
 export const DEFAULT_SETTINGS = Object.freeze({
   enabled: true,
+  // Experimental: publish to every saved Discord account, not only the active one.
+  publishToAllAccounts: false,
 });
 
 export const LEGACY_DETAIL_SETTINGS = Object.freeze([
@@ -68,6 +70,7 @@ export function presenceDetailsForTrack(track, settings = DEFAULT_SETTINGS, acti
       showArtwork: preferences.showArtwork,
       showTimestamps: preferences.showTimestamps,
       showButtons: preferences.showButtons,
+      alternativeDisplay: preferences.alternativeDisplay,
     };
   }
   const keys = track?.settingKeys;

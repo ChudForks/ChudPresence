@@ -1,14 +1,21 @@
-import { activityCatalogIconUrl, compareActivityVersions, downloadActivity, fetchCatalog, readCatalogCache } from './core/activity-repository.js';
+import { activityCatalogBannerUrl, activityCatalogIconUrl, compareActivityVersions, downloadActivity, fetchCatalog, readCatalogCache } from './core/activity-repository.js';
 import { requestHostPermissions } from './core/activity-permissions.js';
-import { renderActivitySites } from './activity-sites-ui.js';
+import { activityOptionKey, activityOptionMessage, activityOptionValue, renderActivityOptions, writeActivityOption } from './activity-settings-ui.js';
 import { diagnosticEntryCount, formatDeveloperDiagnostics } from './core/developer-diagnostics.js';
 import { isFirefox, browserName, extensionsPageUrl, USER_SCRIPTS_REQUIRED, USER_SCRIPTS_SETTINGS_HINT, USER_SCRIPTS_UNAVAILABLE, configureUserScriptsDialog, openUserScriptsSettings } from './platform/browser-api.js';
 import {
+  ACTIVITY_BANNER_FILES,
+  MAX_ACTIVITY_BANNER_BYTES,
   MAX_ACTIVITY_ICON_BYTES,
+  activityBannerType,
+  validateActivityBanner,
   validateActivityIcon,
   validateActivityMetadata,
   validateActivitySource,
   isSupportedActivityApiVersion,
+  missingActivityFeatures,
+  recommendedActivityExtensionVersion,
+  unknownActivityMetadataFields,
 } from './core/activity-validator.js';
 
 const api = globalThis.browser || globalThis.chrome;
@@ -26,6 +33,7 @@ const selectedFiles = document.getElementById('selected-files');
 const developerEnabled = document.getElementById('developer-enabled');
 const developerPanel = document.getElementById('developer-panel');
 const userScriptsDialog = document.getElementById('user-scripts-dialog');
+const missingFeaturesDialog = document.getElementById('missing-features-dialog');
 const logActivity = document.getElementById('developer-log-activity');
 const logKind = document.getElementById('developer-log-kind');
 const logLevel = document.getElementById('developer-log-level');
@@ -37,6 +45,8 @@ const inspector = document.getElementById('activity-inspector');
 const inspectorContent = document.getElementById('inspector-content');
 const libraryLayout = document.getElementById('library-layout');
 const heroWall = document.getElementById('hero-wall');
+const tabsNav = document.getElementById('library-tabs');
+const ambientLights = [document.getElementById('ambient-a'), document.getElementById('ambient-b')];
 
 let catalog = null;
 let installed = [];
@@ -52,12 +62,100 @@ let currentView = 'discover';
 const selectedActivities = new Map();
 const inspectorDisclosures = new Map();
 const pendingQuickActions = new Set();
+// What Install anyway in the missing features dialog runs.
+let pendingMissingFeaturesAction = null;
 let inspectorRenderKey = '';
 let renderedInspectorId = '';
 let discoverRenderKey = '';
 let installedRenderKey = '';
 let updatesRenderKey = '';
 let heroWallKey = null;
+let inspectorIcon = '';
+let ambientIcon = '';
+let ambientLight = 0;
+const statValues = new Map();
+
+function prefersReducedMotion() {
+  return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+}
+
+// The room takes on the colour of the Activity in focus: two blurred copies of
+// its icon cross-fade behind the page.
+function setAmbient(icon = '') {
+  if (icon === ambientIcon) return;
+  ambientIcon = icon;
+  if (icon) {
+    ambientLight = 1 - ambientLight;
+    ambientLights[ambientLight].src = icon;
+  }
+  ambientLights.forEach((light, index) => light.classList.toggle('is-lit', Boolean(icon) && index === ambientLight));
+}
+
+// Without a card under the cursor, the light belongs to the open Activity page.
+function restAmbient() {
+  setAmbient(inspector.classList.contains('is-open') ? inspectorIcon : '');
+}
+
+// Cards light up under the cursor and lean toward it.
+function lightRow(row, event) {
+  if (!row.style || !row.getBoundingClientRect) return;
+  const box = row.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const x = (event.clientX - box.left) / box.width;
+  const y = (event.clientY - box.top) / box.height;
+  row.style.setProperty('--mx', `${(x * 100).toFixed(1)}%`);
+  row.style.setProperty('--my', `${(y * 100).toFixed(1)}%`);
+  if (event.pointerType !== 'mouse' || prefersReducedMotion()) return;
+  row.style.setProperty('--rx', `${((.5 - y) * 6).toFixed(2)}deg`);
+  row.style.setProperty('--ry', `${((x - .5) * 7).toFixed(2)}deg`);
+}
+
+function releaseRow(row) {
+  row.style?.removeProperty('--rx');
+  row.style?.removeProperty('--ry');
+  restAmbient();
+}
+
+// The section marker glides to the active tab.
+function moveTabIndicator() {
+  const active = [...document.querySelectorAll('.tab')].find((button) => button.classList.contains('is-active'));
+  if (!tabsNav?.style || typeof active?.offsetLeft !== 'number') return;
+  tabsNav.style.setProperty('--tab-x', `${active.offsetLeft}px`);
+  tabsNav.style.setProperty('--tab-w', `${active.offsetWidth}px`);
+  tabsNav.classList.add('has-indicator');
+}
+
+// Heading figures count up to their new value.
+function setStat(id, value) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  const from = statValues.get(id) ?? 0;
+  statValues.set(id, value);
+  if (from === value || prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+    node.textContent = String(value);
+    return;
+  }
+  const started = performance.now();
+  const step = (now) => {
+    if (statValues.get(id) !== value) return;
+    const progress = Math.min(1, (now - started) / 800);
+    node.textContent = String(Math.round(from + (value - from) * (1 - (1 - progress) ** 3)));
+    if (progress < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// Opening an Activity carries its icon from the card to the page heading.
+function flyLogo(origin) {
+  const logo = inspectorContent.querySelector('.inspector-identity')?.querySelector('.activity-logo');
+  if (!origin?.width || !logo?.animate || prefersReducedMotion()) return;
+  const target = logo.getBoundingClientRect();
+  if (!target.width) return;
+  logo.animate([
+    { transformOrigin: '0 0', transform: `translate(${origin.left - target.left}px, ${origin.top - target.top}px) scale(${origin.width / target.width})` },
+    { transformOrigin: '0 0', transform: 'none' },
+  ], { duration: 720, easing: 'cubic-bezier(.16, 1, .3, 1)' });
+}
 
 function visibleList() {
   return { discover: discoverList, installed: installedList, updates: updatesList }[currentView];
@@ -89,6 +187,8 @@ function updateRowSelection() {
 }
 
 function selectActivity(id, { open = false } = {}) {
+  const origin = open ? activityRows().find((row) => row.dataset.activityId === id)
+    ?.querySelector('.activity-logo')?.getBoundingClientRect?.() : null;
   rememberInspectorDisclosure();
   selectedActivities.set(currentView, id);
   updateRowSelection();
@@ -96,6 +196,7 @@ function selectActivity(id, { open = false } = {}) {
   if (open) {
     setInspectorOpen(true);
     focusInspector();
+    flyLogo(origin);
   }
 }
 
@@ -103,6 +204,7 @@ function setInspectorOpen(open) {
   inspector.classList.toggle('is-open', open);
   inspector.hidden = !open;
   document.getElementById('catalog-region').hidden = open;
+  restAmbient();
 }
 
 function closeInspector() {
@@ -117,10 +219,11 @@ function focusInspector() {
   inspectorContent.querySelector('.inspector-name')?.focus({ preventScroll: true });
 }
 
-function settingControl(id) {
+/** The settings panel control for an option key such as `setting:label`. */
+function settingControl(key) {
   for (const row of inspectorContent.querySelectorAll('.activity-setting')) {
     const control = row.querySelector('input') || row.querySelector('select');
-    if (control?.dataset.settingId === id) return control;
+    if (control && activityOptionKey(control) === key) return control;
   }
   return null;
 }
@@ -141,6 +244,13 @@ function replaceActivityRows(target, rows) {
   const focusedId = focusedRow?.dataset.activityId;
   const focusedQuickAction = active?.matches?.('.activity-quick-action');
   const focusedIndex = activityRows(target).indexOf(focusedRow);
+  // Only cards new to the list make an entrance, one after another; redrawn cards stay put.
+  const present = new Set(activityRows(target).map((row) => row.dataset.activityId));
+  let arrivals = 0;
+  for (const row of rows) {
+    if (present.has(row.dataset.activityId)) row.classList.add('is-settled');
+    else row.style?.setProperty('--i', String(Math.min(arrivals++, 14)));
+  }
   target.replaceChildren(...rows);
   if (target === visibleList() && focusedId) {
     const row = rows.find((row) => row.dataset.activityId === focusedId)
@@ -277,12 +387,83 @@ function formatVersion(version) {
   return `v${version}`;
 }
 
+function extensionVersion() {
+  return api.runtime?.getManifest?.().version || '0.0.0';
+}
+
+// What an Activity that runs here goes without until ChudPresence updates, or null.
+function missingFeatures(entry) {
+  return entry && !compatibilityMessage(entry) && !entry.compatibilityStatus
+    ? missingActivityFeatures(entry, extensionVersion()) : null;
+}
+
+// Whether installing this version would turn off a feature the installed copy has, or the
+// person has not yet been told about. An update that leaves out only what was already
+// missing asks nothing.
+function hasNewlyMissingFeatures(entry, missing) {
+  const before = installed.find(({ id }) => id === entry.id)?.missingFeatures;
+  if (!before) return true;
+  const known = new Set(before.features.map((feature) => feature.name.toLowerCase()));
+  return missing.features.some((feature) => !known.has(feature.name.toLowerCase()));
+}
+
+function missingFeaturesSentence(missing, subject) {
+  const version = `ChudPresence ${formatVersion(missing.recommendedVersion)} or newer`;
+  return missing.features.length
+    ? `${subject} works with this version of ChudPresence, but ${missing.features.length === 1 ? 'this feature stays' : 'these features stay'} off until you have ${version}:`
+    : `${subject} works with this version of ChudPresence, but some of its features stay off until you have ${version}.`;
+}
+
+function missingFeaturesList(missing) {
+  const list = element('ul', 'missing-features-list');
+  // Name each feature's own version only when the features need different ones.
+  const versions = new Set(missing.features.map((feature) => feature.minExtensionVersion));
+  for (const feature of missing.features) {
+    const item = element('li');
+    item.append(element('strong', '', feature.name));
+    if (feature.description) item.append(element('span', 'missing-feature-description', ` · ${feature.description}`));
+    if (versions.size > 1) item.append(element('span', 'missing-feature-version', `Needs ${formatVersion(feature.minExtensionVersion)}`));
+    list.append(item);
+  }
+  return list;
+}
+
+function missingFeaturesNotice(missing, name) {
+  const notice = element('div', 'notice limited missing-features');
+  const body = element('div', 'notice-body');
+  body.append(element('p', '', missingFeaturesSentence(missing, name)));
+  if (missing.features.length) body.append(missingFeaturesList(missing));
+  body.append(element('p', 'notice-aside', 'They turn on once ChudPresence updates. You do not need to reinstall the Activity.'));
+  notice.append(body);
+  return notice;
+}
+
+/**
+ * Before installing an Activity that runs here without some of its features, say which, and
+ * install only when the person chooses to. Install anyway runs `proceed` from its own click,
+ * so the browser's permission request still has a user gesture.
+ */
+function showMissingFeaturesDialog(entry, missing, proceed, { update = false } = {}) {
+  document.getElementById('missing-features-eyebrow').textContent =
+    `Works with ChudPresence ${formatVersion(extensionVersion())}`;
+  document.getElementById('missing-features-title').textContent =
+    `Some features need ChudPresence ${formatVersion(missing.recommendedVersion)}`;
+  document.getElementById('missing-features-summary').textContent = missingFeaturesSentence(missing, entry.name);
+  document.getElementById('missing-features-list').replaceChildren(
+    ...(missing.features.length ? [missingFeaturesList(missing)] : []));
+  document.getElementById('confirm-missing-features').textContent = update ? 'Update anyway' : 'Install anyway';
+  pendingMissingFeaturesAction = proceed;
+  if (!missingFeaturesDialog.open) missingFeaturesDialog.showModal();
+}
+
 function compatibilityMessage(entry) {
-  const currentVersion = api.runtime?.getManifest?.().version || '0.0.0';
+  const currentVersion = extensionVersion();
   if (!isSupportedActivityApiVersion(entry.apiVersion)) return `Requires Activity API v${entry.apiVersion}`;
   if (entry.minExtensionVersion && compareActivityVersions(currentVersion, entry.minExtensionVersion) < 0) {
     return `Requires ChudPresence ${formatVersion(entry.minExtensionVersion)} or newer`;
   }
+  // The catalog loader could not read this entry, so it cannot be installed.
+  if (entry.unsupportedBy !== undefined) return 'Requires a newer version of ChudPresence';
   return '';
 }
 
@@ -302,6 +483,12 @@ function refreshCounters() {
   const updateBadge = document.getElementById('update-count');
   updateBadge.textContent = String(updateCount);
   updateBadge.classList.toggle('has-updates', updateCount > 0);
+  const activeCount = installed.filter((record) => record.status === 'detected').length;
+  setStat('stat-catalog', catalog?.activities?.length || 0);
+  setStat('stat-installed', installed.length);
+  setStat('stat-active', activeCount);
+  document.getElementById('stat-active-card')?.classList.toggle('is-live', activeCount > 0);
+  moveTabIndicator();
 }
 
 function appendEmpty(target, title, detail) {
@@ -369,16 +556,73 @@ function activityLogo(entry) {
   return mark;
 }
 
-// A blurred copy of the Activity icon tints its card with the brand's color.
-function activityGlow(entry, className) {
+// Decorative copies of the Activity icon: a blurred one washes its card in the
+// brand's color, and an oversized one sits faintly in the corner.
+function activityArt(entry, ...classNames) {
   const icon = cardIcon(entry.id, entry.icon, entry.catalogSource);
-  if (!icon) return null;
-  const glow = element('img', className);
-  glow.src = icon;
-  glow.alt = '';
-  glow.setAttribute('aria-hidden', 'true');
-  glow.addEventListener('error', () => glow.remove());
-  return glow;
+  if (!icon) return [];
+  return classNames.map((className) => {
+    const image = element('img', className);
+    image.src = icon;
+    image.alt = '';
+    image.setAttribute('aria-hidden', 'true');
+    image.addEventListener('error', () => image.remove());
+    return image;
+  });
+}
+
+// An installed Activity keeps its banner in extension storage, and each version of it is
+// asked for once. A catalog Activity's banner is read from its pinned repository revision.
+const storedBanners = new Map();
+const shownBanners = new Set();
+
+function bannerKey(entry) {
+  if (entry.banner?.sha256) return `${entry.id}:${entry.banner.sha256}`;
+  return typeof entry.banner === 'string' ? activityCatalogBannerUrl(entry) : '';
+}
+
+function bannerAddress(entry, key) {
+  if (!entry.banner?.sha256) return key;
+  if (!storedBanners.has(key)) {
+    storedBanners.set(key, extensionMessage({ type: 'ACTIVITY_BANNER', id: entry.id }).then((result) => {
+      const banner = typeof result?.banner === 'string' ? result.banner : '';
+      storedBanners.set(key, banner);
+      return banner;
+    }).catch(() => {
+      storedBanners.delete(key);
+      return '';
+    }));
+  }
+  return storedBanners.get(key);
+}
+
+// The banner takes over from the icon's glow once it has loaded. Until then, and whenever
+// it cannot load, its host keeps the look of an Activity without a banner.
+function activityBanner(entry, className, host) {
+  const key = bannerKey(entry);
+  if (!key) return [];
+  const image = element('img', className);
+  image.alt = '';
+  image.setAttribute('aria-hidden', 'true');
+  image.addEventListener('load', () => {
+    shownBanners.add(key);
+    host.classList.add('has-banner');
+  });
+  image.addEventListener('error', () => {
+    shownBanners.delete(key);
+    host.classList.remove('has-banner');
+    image.remove();
+  });
+  const show = (address) => {
+    if (!address) return image.remove();
+    // A banner this page has already shown is back at once when its card is redrawn.
+    if (shownBanners.has(key)) host.classList.add('has-banner');
+    image.src = address;
+  };
+  const address = bannerAddress(entry, key);
+  if (typeof address === 'string') show(address);
+  else address.then(show);
+  return [image];
 }
 
 function activityState(record) {
@@ -460,17 +704,25 @@ function activityRow(entry, state, className = '') {
   meta.append(element('span', 'card-category', (entry.category || 'other').replaceAll('-', ' ')),
     element('span', 'row-version', formatVersion(entry.version || '0.0.0')), apiVersion);
   footer.append(meta, actions);
-  const glow = activityGlow(entry, 'activity-glow');
-  if (glow) row.append(glow);
-  row.append(button, footer);
+  row.append(...activityArt(entry, 'activity-glow', 'activity-ghost'), ...activityBanner(entry, 'activity-banner', row), button, footer);
+  const icon = cardIcon(entry.id, entry.icon, entry.catalogSource) || '';
+  row.addEventListener('pointerenter', () => setAmbient(icon));
+  row.addEventListener('pointermove', (event) => lightRow(row, event));
+  row.addEventListener('pointerleave', () => releaseRow(row));
+  row.addEventListener('animationend', (event) => { if (event.target === row) row.classList.add('is-settled'); });
   return row;
 }
 
-function appendPageAccess(content, pageAccess) {
+function appendPageAccess(content, pageAccess, settings) {
   const access = element('details', 'card-page-access');
   access.append(element('summary', '', 'Declared page access'));
   const descriptions = [];
   if (pageAccess?.url) descriptions.push('Page origin and path');
+  if (pageAccess?.title === true) descriptions.push('Page title (the text on the browser tab)');
+  else if (pageAccess?.title?.setting) {
+    const gate = Array.isArray(settings) ? settings.find((setting) => setting?.id === pageAccess.title.setting) : null;
+    descriptions.push(`Page title (the text on the browser tab), only while its “${gate?.label || pageAccess.title.setting}” setting is on`);
+  }
   if (pageAccess?.media) descriptions.push('Media playback and visibility');
   if (pageAccess?.queryParameters?.length) descriptions.push(`Query parameters: ${pageAccess.queryParameters.join(', ')}`);
   for (const [name, capture] of Object.entries(pageAccess?.selectors || {})) {
@@ -503,15 +755,17 @@ function renderInspector() {
   const entry = currentView === 'installed' ? record : catalogEntry;
   const hasRow = activityRows().some((row) => row.dataset.activityId === id);
   const data = entry && hasRow ? {
-    ...entry, icon: entry.icon || catalogEntry?.icon || '', catalogSource: catalogEntry?.catalogSource,
+    ...entry, icon: entry.icon || catalogEntry?.icon || '', banner: entry.banner || catalogEntry?.banner || '',
+    catalogSource: catalogEntry?.catalogSource,
   } : null;
   // Diagnostics change every few seconds. Keep settings, disclosures and focused
   // actions intact unless the selected Activity's visible information changes.
   const metadataKey = JSON.stringify([currentView, data && [
     data.id, data.name, data.description, data.category, data.version, data.apiVersion,
-    data.matches, data.network, data.pageAccess, data.minExtensionVersion, data.icon, data.catalogSource, data.siteAccess, data.sites,
+    data.matches, data.network, data.pageAccess, data.unsupportedBy, data.minExtensionVersion, data.icon, data.banner, data.catalogSource, data.siteAccess, data.sites,
+    data.recommendedExtensionVersion, data.optionalFeatures, data.ignoredFields,
   ], record && [record.version, record.apiVersion, record.matches, record.network, record.enabled, record.status, record.source, record.error,
-    record.compatibilityStatus, record.settings, record.settingValues], developerEnabled.checked]);
+    record.compatibilityStatus, record.settings, record.legacySettings, record.settingValues, record.preferences, record.settingsUi], developerEnabled.checked]);
   if (metadataKey === inspectorRenderKey) return;
   rememberInspectorDisclosure();
   inspectorRenderKey = metadataKey;
@@ -521,20 +775,23 @@ function renderInspector() {
     'activity-remove-action', 'activity-install-action'].find((name) => active?.matches?.('.' + name));
   const focusSummary = sameActivity && active?.matches?.('summary') && active.closest('.activity-detail');
   const focusName = sameActivity && active?.matches?.('.inspector-name');
-  const focusedSetting = sameActivity && active?.closest?.('.activity-settings') ? active.dataset.settingId : null;
+  const focusedSetting = sameActivity && active?.closest?.('.activity-settings') ? activityOptionKey(active) : null;
   const selection = focusedSetting && typeof active.selectionStart === 'number'
     ? [active.selectionStart, active.selectionEnd] : null;
   const scrollTop = inspector.scrollTop;
+  inspectorIcon = data ? cardIcon(data.id, data.icon, data.catalogSource) || '' : '';
   if (!data) {
     renderedInspectorId = '';
     const empty = element('div', 'inspector-empty');
     empty.append(element('h2', '', 'Select an Activity'),
       element('p', '', 'Its details, access requirements, and controls appear here.'));
     inspectorContent.replaceChildren(empty);
+    restAmbient();
     return;
   }
   renderedInspectorId = currentView + ':' + id;
-  const detail = element('article', 'activity-detail');
+  // A page redrawn in place keeps still; only a newly opened Activity makes an entrance.
+  const detail = element('article', sameActivity ? 'activity-detail is-settled' : 'activity-detail');
   detail.dataset.activityId = id;
   const overview = element('div', 'detail-overview');
   const introduction = element('div', 'detail-introduction');
@@ -569,9 +826,9 @@ function renderInspector() {
       actions.append(reload);
     }
   }
-  const glow = activityGlow(data, 'detail-glow');
-  if (glow) overview.append(glow);
-  overview.append(introduction, actions);
+  const backdrop = element('span', 'detail-backdrop');
+  backdrop.append(...activityArt(data, 'detail-glow', 'detail-ghost'), ...activityBanner(data, 'detail-banner', backdrop));
+  overview.append(backdrop, introduction, actions);
   detail.append(overview);
   if (canUpdate && (!record.source?.type || record.source.type === 'local')) {
     detail.append(element('p', 'notice', 'Updating replaces this local package with the catalog version.'));
@@ -579,14 +836,16 @@ function renderInspector() {
   if (compatibility || record?.error || record?.compatibilityStatus) {
     detail.append(element('p', 'notice error', compatibility || record.error || record.compatibilityStatus));
   }
+  const missing = missingFeatures(data);
+  if (missing) detail.append(missingFeaturesNotice(missing, data.name));
   if (record) {
-    const servers = renderActivitySites({ document, activity: record, api, sendMessage: extensionMessage,
-      onChanged: () => refreshInstalled() });
-    if (servers) configuration.append(servers);
-    renderActivitySettings(record, configuration);
+    // The same panel the popup shows for this Activity.
+    configuration.append(renderActivityOptions({ document, activity: record, onChange: saveActivityOption,
+      sites: { api, sendMessage: extensionMessage, onChanged: () => refreshInstalled() } }));
   }
   const information = inspectorSection('Package details', 'package');
   const metadata = element('dl', 'inspector-metadata');
+  const unreadFields = data.ignoredFields || unknownActivityMetadataFields(data);
   const fields = [
     [currentView === 'installed' ? 'Version' : 'Catalog version', formatVersion(data.version || '0.0.0')],
     ...(record && currentView !== 'installed' ? [['Installed', formatVersion(record.version)]] : []),
@@ -596,41 +855,54 @@ function renderInspector() {
         : (currentView === 'installed' ? record.source?.repository : data.catalogSource?.repository) || 'ChudPresence repository'],
     ['Identifier', data.id],
     ...(data.minExtensionVersion ? [['Requires', 'ChudPresence ' + formatVersion(data.minExtensionVersion)]] : []),
+    ...(recommendedActivityExtensionVersion(data)
+      ? [['Recommended', 'ChudPresence ' + formatVersion(recommendedActivityExtensionVersion(data))]] : []),
+    // Fields a later ChudPresence added, kept for when this version is updated.
+    ...(developerEnabled.checked && unreadFields.length ? [['Not used by this version', unreadFields.join(', ')]] : []),
   ];
   for (const [label, value] of fields) metadata.append(element('dt', '', label),
     element('dd', ['Version', 'Catalog version', 'Installed', 'Identifier'].includes(label) ? 'version-value' : '', value));
   information.append(metadata);
   configuration.append(information);
-  const websites = inspectorSection('Supported websites', 'websites');
-  const sites = element('ul', 'inspector-sites');
-  for (const match of data.matches || []) sites.append(element('li', '', match));
-  if (data.siteAccess === 'user-configured') websites.append(element('p', 'access-explanation',
-    'Runs only on servers you add. After installing, open your server and choose Enable ' + data.name + ' on this site in the popup, or add its URL here.'));
-  websites.append(sites);
-  configuration.append(websites);
+  // An entry this version could not read carries no websites or access to show.
+  const unreadable = data.unsupportedBy !== undefined;
+  if (!unreadable) {
+    const websites = inspectorSection('Supported websites', 'websites');
+    const sites = element('ul', 'inspector-sites');
+    for (const match of data.matches || []) sites.append(element('li', '', match));
+    if (data.siteAccess === 'user-configured') websites.append(element('p', 'access-explanation',
+      'Runs only on servers you add. After installing, open your server and choose Enable ' + data.name + ' on this site in the popup, or add its URL here.'));
+    websites.append(sites);
+    configuration.append(websites);
+  }
   const access = inspectorSection('Access & privacy', 'access');
-  if (record && currentView !== 'installed' && (record.version !== data.version || record.apiVersion !== data.apiVersion)) {
-    access.append(element('p', 'access-explanation', 'The access below applies to catalog ' + formatVersion(data.version) + '. Select this Activity in Installed to review the installed package.'));
+  if (unreadable) {
+    access.append(element('span', 'trust-label is-unsupported', 'Needs a newer ChudPresence'),
+      element('p', 'access-explanation', 'This version of ChudPresence cannot read this Activity’s catalog entry, so its websites, page access, and network access are not shown. Update ChudPresence to review and install it.'));
+  } else {
+    if (record && currentView !== 'installed' && (record.version !== data.version || record.apiVersion !== data.apiVersion)) {
+      access.append(element('p', 'access-explanation', 'The access below applies to catalog ' + formatVersion(data.version) + '. Select this Activity in Installed to review the installed package.'));
+    }
+    const trusted = !data.apiVersion || data.apiVersion === 1;
+    access.append(element('span', `trust-label ${data.apiVersion === 2 ? 'is-sandboxed' : trusted ? 'is-trusted' : 'is-unsupported'}`,
+      data.apiVersion === 2 ? 'Sandboxed Activity' : trusted ? 'Trusted Activity code' : 'Unsupported Activity API'),
+      element('p', 'access-explanation', data.apiVersion === 2
+        ? 'Runs in a sandbox. Page reads are limited to the fields declared below, on websites you approve.'
+        : trusted ? 'Runs as trusted JavaScript on approved websites. V1 code can read page content and does not have V2’s sandbox or declared page-read restrictions.'
+          : 'This Activity API is not supported by this extension version. Update ChudPresence before reviewing and installing this package.'));
+    if (data.apiVersion === 2) appendPageAccess(access, data.pageAccess, data.settings);
+    const network = element('p', 'access-explanation', data.network?.length
+      ? 'Additional network access is requested for these declared origins:' : 'No additional network origins declared.');
+    access.append(network);
+    if (data.network?.length) {
+      const origins = element('ul', 'inspector-sites');
+      for (const origin of data.network) origins.append(element('li', '', origin));
+      access.append(origins);
+    }
+    access.append(element('p', 'access-explanation', data.siteAccess === 'user-configured'
+      ? 'Adding a server requests access to that website. Browser site permission covers its hostname; this Activity also checks the saved protocol, port, and base path. No discovery runs on other websites.'
+      : 'Installation and enabling request browser access to the declared websites and network origins. Activity reports are checked before becoming Discord Rich Presence.'));
   }
-  const trusted = !data.apiVersion || data.apiVersion === 1;
-  access.append(element('span', `trust-label ${data.apiVersion === 2 ? 'is-sandboxed' : trusted ? 'is-trusted' : 'is-unsupported'}`,
-    data.apiVersion === 2 ? 'Sandboxed Activity' : trusted ? 'Trusted Activity code' : 'Unsupported Activity API'),
-    element('p', 'access-explanation', data.apiVersion === 2
-      ? 'Runs in a sandbox. Page reads are limited to the fields declared below, on websites you approve.'
-      : trusted ? 'Runs as trusted JavaScript on approved websites. V1 code can read page content and does not have V2’s sandbox or declared page-read restrictions.'
-        : 'This Activity API is not supported by this extension version. Update ChudPresence before reviewing and installing this package.'));
-  if (data.apiVersion === 2) appendPageAccess(access, data.pageAccess);
-  const network = element('p', 'access-explanation', data.network?.length
-    ? 'Additional network access is requested for these declared origins:' : 'No additional network origins declared.');
-  access.append(network);
-  if (data.network?.length) {
-    const origins = element('ul', 'inspector-sites');
-    for (const origin of data.network) origins.append(element('li', '', origin));
-    access.append(origins);
-  }
-  access.append(element('p', 'access-explanation', data.siteAccess === 'user-configured'
-    ? 'Adding a server requests access to that website. Browser site permission covers its hostname; this Activity also checks the saved protocol, port, and base path. No discovery runs on other websites.'
-    : 'Installation and enabling request browser access to the declared websites and network origins. Activity reports are checked before becoming Discord Rich Presence.'));
   columns.append(configuration, access);
   detail.append(columns);
   const disclosure = detail.querySelector('.card-page-access');
@@ -653,6 +925,7 @@ function renderInspector() {
     const button = detail.querySelector('.' + focusClass);
     (button?.disabled ? detail.querySelector('.activity-toggle-action') : button)?.focus({ preventScroll: true });
   }
+  restAmbient();
 }
 
 function renderDiscover() {
@@ -692,103 +965,57 @@ function renderDiscover() {
   if (currentView === 'discover') syncSelection();
 }
 
-function renderActivitySettings(record, card) {
-  if (!record.settings?.length) return;
-  const group = element('fieldset', 'activity-settings');
-  group.append(element('legend', '', 'Activity settings'));
-  const status = element('div', 'setting-status');
-  for (const setting of record.settings) {
-    const row = element('label', 'activity-setting');
-    row.append(element('span', '', setting.label));
-    let control;
-    if (setting.type === 'boolean') {
-      control = document.createElement('input');
-      control.type = 'checkbox';
-      control.checked = record.settingValues?.[setting.id] ?? setting.default;
-    } else if (setting.type === 'select') {
-      control = document.createElement('select');
-      for (const option of setting.options || []) {
-        const choice = new Option(option.label, option.value);
-        control.add(choice);
-      }
-      control.value = record.settingValues?.[setting.id] ?? setting.default;
-    } else {
-      control = document.createElement('input');
-      control.type = setting.type === 'number' ? 'number' : setting.type;
-      if (setting.type === 'number' || setting.type === 'range') {
-        control.min = String(setting.min);
-        control.max = String(setting.max);
-        if (setting.step !== undefined) control.step = String(setting.step);
-        const currentValue = record.settingValues?.[setting.id] ?? setting.default;
-        control.value = String(currentValue);
-        if (setting.type === 'range') {
-          const output = element('output', 'setting-output', String(currentValue));
-          control.addEventListener('input', () => { output.value = control.value; output.textContent = control.value; });
-          row.append(output);
-        }
-      } else {
-        control.type = 'text';
-        control.maxLength = setting.maxLength ?? 256;
-        control.value = record.settingValues?.[setting.id] ?? setting.default;
-      }
+/** Save one control from the shared settings panel: a built-in presence option or an Activity setting. */
+async function saveActivityOption(control, option) {
+  if (!option) return;
+  const key = activityOptionKey(option);
+  const status = control.closest('.activity-options')?.querySelector('.setting-status');
+  const hadFocus = document.activeElement === control;
+  const selection = control.type === 'text' ? [control.selectionStart, control.selectionEnd] : null;
+  const currentRecord = installed.find(({ id }) => id === option.activityId);
+  const previous = activityOptionValue(currentRecord, option);
+  control.disabled = true;
+  if (status) status.textContent = '';
+  let saved = false;
+  try {
+    const result = await extensionMessage(activityOptionMessage(option));
+    // Replace rather than edit the saved values: paused diagnostics hold the previous objects.
+    if (currentRecord && option.kind === 'preference') {
+      currentRecord.preferences = result?.preferences || { ...currentRecord.preferences, [option.id]: option.value };
+    } else if (currentRecord) {
+      currentRecord.settingValues = { ...currentRecord.settingValues, [option.id]: result?.value ?? option.value };
     }
-    control.setAttribute('aria-label', setting.label);
-    control.dataset.settingId = setting.id;
-    control.addEventListener('change', async () => {
-      const hadFocus = document.activeElement === control;
-      const selection = control.type === 'text' ? [control.selectionStart, control.selectionEnd] : null;
-      const currentRecord = installed.find(({ id }) => id === record.id) || record;
-      const previous = currentRecord.settingValues?.[setting.id] ?? setting.default;
-      const value = setting.type === 'boolean'
-        ? control.checked
-        : setting.type === 'number' || setting.type === 'range'
-          ? Number(control.value)
-          : control.value;
-      control.disabled = true;
-      status.textContent = '';
-      let saved = false;
-      try {
-        const result = await extensionMessage({ type: 'ACTIVITY_SET_SETTING', id: record.id, settingId: setting.id, value });
-        record.settingValues = { ...currentRecord.settingValues, [setting.id]: result.value ?? value };
-        currentRecord.settingValues = record.settingValues;
-        saved = true;
-        await refreshInstalled();
-      } catch (error) {
-        if (!saved) {
-          if (setting.type === 'boolean') control.checked = previous;
-          else control.value = String(previous);
-          const output = row.querySelector('output');
-          if (output) { output.value = control.value; output.textContent = control.value; }
-        }
-        status.textContent = saved
-          ? `Saved, but Activity state could not refresh: ${error.message}`
-          : error.message || 'Could not save this setting.';
-        setLibraryStatus(status.textContent, 'error');
-      } finally {
-        control.disabled = false;
-        // Disabling a saving input can move native browser focus to the body.
-        // Restore it after replacement, unless the user moved to another field.
-        if (hadFocus && (!document.activeElement || document.activeElement === document.body || document.activeElement === control)) {
-          const target = settingControl(setting.id);
-          target?.focus({ preventScroll: true });
-          if (selection && target?.type === 'text') target.setSelectionRange(...selection);
-        }
-      }
-    });
-    row.append(control);
-    group.append(row);
+    saved = true;
+    await refreshInstalled();
+  } catch (error) {
+    if (!saved) writeActivityOption(control, previous);
+    const message = saved
+      ? `Saved, but Activity state could not refresh: ${error.message}`
+      : error.message || 'Could not save this setting.';
+    if (status) status.textContent = message;
+    setLibraryStatus(message, 'error');
+  } finally {
+    control.disabled = false;
+    // Disabling a saving input can move native browser focus to the body.
+    // Restore it after replacement, unless the user moved to another field.
+    if (hadFocus && (!document.activeElement || document.activeElement === document.body || document.activeElement === control)) {
+      const target = settingControl(key);
+      target?.focus({ preventScroll: true });
+      if (selection && target?.type === 'text') target.setSelectionRange(...selection);
+    }
   }
-  group.append(status);
-  card.append(group);
 }
 
 function renderInstalled() {
   const entries = installed.map((record) => {
     const catalogEntry = catalog?.activities?.find((entry) => entry.id === record.id);
-    return { ...record, icon: record.icon || catalogEntry?.icon || '', catalogSource: catalogEntry?.catalogSource };
+    return {
+      ...record, icon: record.icon || catalogEntry?.icon || '', banner: record.banner || catalogEntry?.banner || '',
+      catalogSource: catalogEntry?.catalogSource,
+    };
   });
   const key = JSON.stringify(entries.map((entry) => [entry.id, entry.name, entry.description, entry.category,
-    entry.version, entry.apiVersion, entry.icon, entry.catalogSource, entry.enabled, entry.status, entry.error, entry.source?.type, pendingQuickActions.has(entry.id)]));
+    entry.version, entry.apiVersion, entry.icon, entry.banner, entry.catalogSource, entry.enabled, entry.status, entry.error, entry.source?.type, pendingQuickActions.has(entry.id)]));
   if (key !== installedRenderKey) {
     installedRenderKey = key;
     const rows = entries.map((entry) => activityRow(entry,
@@ -821,31 +1048,58 @@ function renderUpdates() {
   replaceActivityRows(updatesList, rows);
 }
 
-// The page heading is decorated with a wall of the catalog's own icons.
+// The page heading is decorated with the catalog's own icons, in orbit around the logo:
+// one tile for each Activity, so the orbit grows and shrinks with the catalog.
+// A ring holds this many tiles before neighbours would touch, inner ring first.
+const ORBIT_ROOM = [7, 12, 17];
+
+function showTileIcon(tile, entry) {
+  let image = tile.querySelector('img');
+  if (!image) {
+    image = element('img');
+    image.alt = '';
+    // An icon that cannot load leaves the Activity's initial on its tile.
+    image.addEventListener('error', () => { image.remove(); tile.textContent = entry.name?.charAt(0) || ''; });
+    tile.replaceChildren(image);
+  }
+  if (image.src !== entry.icon) image.src = entry.icon;
+}
+
 function renderHeroWall() {
   const sources = catalog?.activities?.length ? catalog.activities : installed;
-  const icons = [...new Set(sources.map((entry) => cardIcon(entry.id, entry.icon, entry.catalogSource)).filter(Boolean))];
-  const key = icons.join('\n');
-  if (key === heroWallKey) return;
-  heroWallKey = key;
-  // The wall has six columns. A stride sharing no factor with the icon count
-  // visits every icon, and each row is offset by one so tiles above differ too.
-  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
-  const stride = [5, 7, 11, 13].find((step) => gcd(step, icons.length) === 1 && (6 * step + 1) % icons.length) || 1;
-  const tiles = [];
-  for (let index = 0; index < 24; index += 1) {
-    const tile = element('span', 'hero-tile');
-    const icon = icons[(index * stride + Math.floor(index / 6)) % icons.length];
-    if (icon) {
-      const image = element('img');
-      image.src = icon;
-      image.alt = '';
-      image.addEventListener('error', () => image.remove());
-      tile.append(image);
-    }
-    tiles.push(tile);
+  const room = ORBIT_ROOM.reduce((sum, count) => sum + count, 0);
+  const icons = new Set();
+  const shown = [];
+  for (const entry of sources) {
+    const icon = cardIcon(entry.id, entry.icon, entry.catalogSource);
+    if (!icon || icons.has(icon) || shown.length === room) continue;
+    icons.add(icon);
+    shown.push({ id: entry.id, name: entry.name, icon });
   }
-  heroWall.replaceChildren(...tiles);
+  // The same Activities with new icon addresses, as after a catalog refresh, keep their places.
+  const key = shown.map((entry) => entry.id).join('\n');
+  if (key === heroWallKey) {
+    shown.forEach((entry, index) => showTileIcon(heroWall.children[index], entry));
+    return;
+  }
+  heroWallKey = key;
+  // Rings share the tiles in proportion to their size; spare tiles go to the largest remainders.
+  const shares = ORBIT_ROOM.map((count) => shown.length * count / room);
+  const counts = shares.map(Math.floor);
+  const spare = shares.map((share, ring) => ring).sort((a, b) => (shares[b] % 1) - (shares[a] % 1) || b - a);
+  for (let left = shown.length - counts.reduce((sum, count) => sum + count, 0); left > 0; left -= 1) counts[spare.shift()] += 1;
+  // Each Activity joins the emptiest ring, so neighbours in the catalog land on different rings.
+  const placed = counts.map(() => 0);
+  heroWall.replaceChildren(...shown.map((entry, index) => {
+    const ring = counts.reduce((best, count, candidate) => (placed[candidate] < count
+      && (best < 0 || placed[candidate] / count <= placed[best] / counts[best]) ? candidate : best), -1);
+    const tile = element('span', `hero-tile ring-${ring + 1}`);
+    tile.style?.setProperty('--a', `${(360 * placed[ring] / counts[ring]).toFixed(2)}deg`); // Its place on its ring.
+    tile.style?.setProperty('--i', String(index)); // Its turn to appear.
+    placed[ring] += 1;
+    showTileIcon(tile, entry);
+    return tile;
+  }));
 }
 
 function renderAll() {
@@ -879,6 +1133,7 @@ function showView(view) {
   libraryLayout.classList.toggle('is-developer', view === 'developer');
   setInspectorOpen(false);
   syncSelection();
+  moveTabIndicator();
 }
 
 function describeCatalog(cached, fetchedAt) {
@@ -999,10 +1254,17 @@ async function installPackage(activityPackage) {
   return result;
 }
 
-async function installRepositoryActivity(entry, { stayInView = false } = {}) {
+async function installRepositoryActivity(entry, { stayInView = false, acceptedMissingFeatures = false } = {}) {
   try {
     const compatibility = compatibilityMessage(entry);
     if (compatibility) throw new Error(compatibility);
+    const missing = missingFeatures(entry);
+    if (missing && !acceptedMissingFeatures && hasNewlyMissingFeatures(entry, missing)) {
+      const update = installed.some(({ id }) => id === entry.id);
+      showMissingFeaturesDialog(entry, missing,
+        () => installRepositoryActivity(entry, { stayInView, acceptedMissingFeatures: true }), { update });
+      return;
+    }
     // Request declared site access from this click before downloading the package.
     if (!await ensureActivityPermissions(requestedActivityOrigins(entry))) return;
     setNotice(catalogNotice, `Downloading ${entry.name}…`);
@@ -1095,23 +1357,39 @@ function filesForLocalPackage() {
     metadataFile: files.find((file) => file.name === 'metadata.json'),
     sourceFile: files.find((file) => file.name === 'activity.js'),
     iconFile: files.find((file) => file.name === 'icon.png'),
+    bannerFile: files.find((file) => ACTIVITY_BANNER_FILES.includes(file.name)),
   };
 }
 
-async function readActivityIcon(file) {
-  if (!file) return '';
-  if (file.size > MAX_ACTIVITY_ICON_BYTES) throw new Error('Activity icon exceeds the 256 KB size limit.');
+async function fileBase64(file) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = '';
   for (let offset = 0; offset < bytes.length; offset += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
   }
-  return validateActivityIcon(`data:image/png;base64,${btoa(binary)}`);
+  return btoa(binary);
+}
+
+// A banner is a package file rather than metadata, so choosing one is all a local package needs.
+async function readActivityBanner(file) {
+  if (!file) return '';
+  if (file.size > MAX_ACTIVITY_BANNER_BYTES) {
+    throw new Error(`Activity banner exceeds the ${Math.round(MAX_ACTIVITY_BANNER_BYTES / 1024)} KB size limit.`);
+  }
+  const banner = `data:${activityBannerType(file.name)};base64,${await fileBase64(file)}`;
+  validateActivityBanner(banner);
+  return banner;
+}
+
+async function readActivityIcon(file) {
+  if (!file) return '';
+  if (file.size > MAX_ACTIVITY_ICON_BYTES) throw new Error('Activity icon exceeds the 256 KB size limit.');
+  return validateActivityIcon(`data:image/png;base64,${await fileBase64(file)}`);
 }
 
 async function updateSelectedFiles() {
   const revision = ++localSelectionRevision;
-  const { metadataFile, sourceFile, iconFile } = filesForLocalPackage();
+  const { metadataFile, sourceFile, iconFile, bannerFile } = filesForLocalPackage();
   pendingLocalPackage = null;
   loadLocalButton.disabled = true;
   if (!metadataFile || !sourceFile) {
@@ -1123,13 +1401,25 @@ async function updateSelectedFiles() {
       metadataFile.text(), sourceFile.text(), readActivityIcon(iconFile),
     ]);
     if (revision !== localSelectionRevision) return;
-    const metadata = validateActivityMetadata(JSON.parse(metadataText));
+    // As installing does; fields this version does not know are named below instead.
+    const metadata = validateActivityMetadata(JSON.parse(metadataText), { lenient: true });
     validateActivitySource(source);
     if (Boolean(metadata.icon) !== Boolean(icon)) {
       throw new Error('Choose icon.png when metadata.json declares an icon, and include the metadata field when using an icon.');
     }
-    pendingLocalPackage = { metadata, source, ...(icon ? { icon: `data:image/png;base64,${icon}` } : {}), sourceType: 'local' };
-    selectedFiles.textContent = `${metadata.name} ${formatVersion(metadata.version)} ready to load.`;
+    const banner = await readActivityBanner(bannerFile);
+    if (revision !== localSelectionRevision) return;
+    pendingLocalPackage = {
+      metadata, source, ...(icon ? { icon: `data:image/png;base64,${icon}` } : {}), ...(banner ? { banner } : {}), sourceType: 'local',
+    };
+    const missing = missingActivityFeatures(metadata, extensionVersion());
+    const unread = unknownActivityMetadataFields(metadata);
+    selectedFiles.textContent = [
+      `${metadata.name} ${formatVersion(metadata.version)} ready to load.`,
+      ...(missing ? [`Until ChudPresence ${formatVersion(missing.recommendedVersion)}, it runs without ${
+        missing.features.length ? missing.features.map((feature) => feature.name).join(', ') : 'some of its features'}.`] : []),
+      ...(unread.length ? [`Not used by this version: ${unread.join(', ')}.`] : []),
+    ].join(' ');
     loadLocalButton.disabled = false;
   } catch (error) {
     if (revision !== localSelectionRevision) return;
@@ -1175,6 +1465,15 @@ async function initialize() {
   }
   document.getElementById('refresh-catalog').addEventListener('click', refreshCatalog);
   document.getElementById('close-user-scripts-dialog').addEventListener('click', () => userScriptsDialog.close());
+  document.getElementById('cancel-missing-features').addEventListener('click', () => missingFeaturesDialog.close());
+  missingFeaturesDialog.addEventListener('close', () => { pendingMissingFeaturesAction = null; });
+  document.getElementById('confirm-missing-features').addEventListener('click', () => {
+    const proceed = pendingMissingFeaturesAction;
+    pendingMissingFeaturesAction = null;
+    missingFeaturesDialog.close();
+    // Run from this click so the browser's permission request keeps its user gesture.
+    proceed?.();
+  });
   document.getElementById('open-extension-details').addEventListener('click', async () => {
     try {
       const granted = await openUserScriptsSettings(api);
@@ -1193,7 +1492,7 @@ async function initialize() {
   });
   document.getElementById('inspector-close').addEventListener('click', closeInspector);
   inspector.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !event.defaultPrevented && !userScriptsDialog.open) {
+    if (event.key === 'Escape' && !event.defaultPrevented && !userScriptsDialog.open && !missingFeaturesDialog.open) {
       event.preventDefault();
       closeInspector();
     }
@@ -1208,6 +1507,27 @@ async function initialize() {
       }
     });
   }
+  globalThis.addEventListener?.('resize', moveTabIndicator);
+  // The orbit leans a little toward the cursor.
+  const hero = document.getElementById('library-hero');
+  hero?.addEventListener('pointermove', (event) => {
+    if (!hero.style || event.pointerType !== 'mouse' || prefersReducedMotion()) return;
+    const box = hero.getBoundingClientRect();
+    hero.style.setProperty('--tilt-x', `${(((event.clientX - box.left) / box.width - .5) * 10).toFixed(2)}deg`);
+    hero.style.setProperty('--tilt-y', `${((.5 - (event.clientY - box.top) / box.height) * 8).toFixed(2)}deg`);
+  });
+  hero?.addEventListener('pointerleave', () => {
+    hero.style?.removeProperty('--tilt-x');
+    hero.style?.removeProperty('--tilt-y');
+  });
+  // "/" jumps to the catalog search from anywhere outside a field.
+  document.addEventListener?.('keydown', (event) => {
+    if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || currentView !== 'discover'
+        || inspector.classList.contains('is-open') || userScriptsDialog.open || missingFeaturesDialog.open
+        || event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
+    event.preventDefault();
+    searchInput.focus();
+  });
   searchInput.addEventListener('input', renderDiscover);
   categoryFilter.addEventListener('change', renderDiscover);
   localFiles.addEventListener('change', updateSelectedFiles);

@@ -88,6 +88,9 @@ test('Jellyfin movie reports preserve progress, presentation, and public links w
   assert.equal(report.kind, 'movie');
   assert.equal(report.media.title, 'Example title');
   assert.equal(report.display.state, '2026 • Drama • ★ 8.2');
+  // With the year, genres and rating below the title, the Artist / series choice shows the title.
+  assert.equal(createPresenceIntent({ ...normalizeActivityReport(report), activityId: 'jellyfin', activityName: 'Jellyfin' },
+    Date.now(), { statusDisplay: 'artist' }).statusDisplayType, 'details');
   assert.equal(report.playback.position, 30);
   assert.equal(report.playback.duration, 120);
   assert.equal(report.buttons[0].url, 'https://www.imdb.com/title/tt12345/');

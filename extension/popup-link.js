@@ -45,14 +45,24 @@ export function createPopupLink({ document, api, onChange = () => {} }) {
       const supported = service.supportedFields || (service.displayChoices.length ? ['display'] : []);
       const requested = service.syncRequested ?? service.syncEnabled;
       const active = service.syncActive ?? (service.shared && service.syncEnabled && supported.length > 0);
-      badge.textContent = requested ? active ? 'Sync on' : 'Sync paused' : 'Local';
+      const synced = service.syncFields || ['display'];
+      // Newer Link keeps syncing what every device supports; the rest of the
+      // selection stays local. Older Link pauses the whole service instead.
+      const partial = Array.isArray(service.selectedFields);
+      const local = partial ? service.selectedFields.filter(field => !synced.includes(field)) : [];
+      const labels = fields => fields.map(field => FIELD_LABELS[field]).join(', ');
+      badge.textContent = requested ? active ? 'Sync on' : service.shared ? 'Sync paused' : 'Waiting' : 'Local';
       heading.append(name, badge);
       const help = document.createElement('p');
       help.className = 'link-help';
-      help.textContent = requested && !active ? 'Sync is paused because a device or selected setting is unavailable. Choose compatible settings to resume, or disable sync.'
+      help.textContent = requested && !active
+        ? !service.shared ? 'Waiting for a paired phone with this service. Until then, settings stay on this browser.'
+          : !supported.length ? 'These devices have no settings in common. Sync resumes when they do.'
+            : partial ? 'None of the selected settings work on every device. Choose other settings to resume, or disable sync.'
+              : 'Sync is paused because a selected setting is not supported by every device. Choose compatible settings to resume, or disable sync.'
         : !service.shared ? 'Pair a phone that supports this service to sync its settings.'
           : !supported.length ? 'These devices have no compatible settings.'
-            : requested ? `Syncing: ${(service.syncFields || ['display']).map(field => FIELD_LABELS[field]).join(', ')}.`
+            : requested ? `Syncing: ${labels(synced)}.${local.length ? ` Kept local (not on every device): ${labels(local)}.` : ''}`
               : 'Choose settings and a starting device, then enable sync.';
       card.append(heading, help);
       const actions = document.createElement('div');
@@ -60,7 +70,7 @@ export function createPopupLink({ document, api, onChange = () => {} }) {
       if (service.shared && supported.length) {
         const saved = selections.get(service.id);
         const fields = saved?.version === service.syncVersion ? saved.fields
-          : requested ? (service.syncFields || ['display']).filter(field => supported.includes(field)) : [...supported];
+          : requested ? (service.selectedFields || synced).filter(field => supported.includes(field)) : [...supported];
         let mode;
         const choices = [];
         if (state.selectiveSettings && supported.length > 1) {
@@ -170,8 +180,11 @@ export function createPopupLink({ document, api, onChange = () => {} }) {
     element('link-badge').classList.toggle('is-connected', state.connected === true);
     element('link-connection-title').textContent = paired ? state.deviceName : 'Connect your devices';
     element('link-message').textContent = state.message || 'Pair with the Link app on this PC.';
-    element('link-transport').textContent = state.transport === 'local' ? state.published ? 'Local Discord · publishing'
-      : state.hasPresence === false ? 'Local Discord · ready' : 'Local Discord · accepted'
+    // With an account handoff, Link names the local Discord accounts it publishes to.
+    const localAccounts = Array.isArray(state.accounts) ? state.accounts.filter(account => account?.state !== 'blocked').length : 0;
+    const accountCount = localAccounts > 1 ? ` · ${localAccounts} accounts` : '';
+    element('link-transport').textContent = state.transport === 'local' ? state.published ? `Local Discord · publishing${accountCount}`
+      : state.hasPresence === false ? `Local Discord · ready${accountCount}` : `Local Discord · accepted${accountCount}`
       : state.transport === 'waiting' ? state.recovery === 'startup' ? `Previous session · ${state.fallbackSeconds}s`
         : `Resuming presence in ${state.fallbackSeconds}s`
         : state.transport === 'idle' ? 'Waiting for activity' : 'Headless session';
@@ -181,7 +194,9 @@ export function createPopupLink({ document, api, onChange = () => {} }) {
         ? 'Waiting for the previous local session to clear safely before resuming presence.'
         : state.transport === 'local' && state.hasPresence !== false && !state.published
           ? 'Link accepted the activity. Waiting for confirmation that Discord is publishing it.'
-          : state.publishingMessage || 'Link uses your local Discord app while connected. Headless presence resumes automatically when Link is unavailable.';
+          : state.publishingMessage || (state.accountHandoff
+            ? 'Link shares on your accounts open in Discord on this PC; your other accounts keep sharing directly. Headless presence resumes automatically when Link is unavailable.'
+            : 'Link uses your local Discord app while connected. Headless presence resumes automatically when Link is unavailable.');
     if (state.paired && state.port && document.activeElement !== element('link-port')) element('link-port').value = String(state.port);
     renderServices();
     if (state.conflict) feedback(state.conflict);

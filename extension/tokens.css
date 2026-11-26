@@ -1,0 +1,81 @@
+/* "Stage" design tokens, shared by the popup, the Activity Library, and setup.
+   An ink-black room, glass surfaces, white ink, and the logo's own gradient as the one signature. */
+:root {
+  color-scheme: dark;
+
+  /* The room and its glass. Glass sits on artwork or aurora light, so it is translucent. */
+  --canvas: #060608;
+  --surface: rgba(255, 255, 255, .055);
+  --surface-raised: rgba(255, 255, 255, .09);
+  --surface-hover: rgba(255, 255, 255, .13);
+  --surface-sunken: rgba(0, 0, 0, .3);
+  --surface-solid: #131318;
+  --line: rgba(255, 255, 255, .09);
+  --line-strong: rgba(255, 255, 255, .17);
+  --glass-blur: blur(22px) saturate(150%);
+
+  /* White ink in four strengths. */
+  --text: #fff;
+  --text-soft: rgba(255, 255, 255, .86);
+  --muted: rgba(255, 255, 255, .64);
+  --faint: rgba(255, 255, 255, .46);
+
+  /* The logo's gradient: blue, violet, magenta. */
+  --brand-a: #3d7bff;
+  --brand-b: #8b4dff;
+  --brand-c: #f23fc5;
+  --brand: linear-gradient(100deg, var(--brand-a), var(--brand-b) 52%, var(--brand-c));
+  --accent: #a78bff;
+  --accent-bright: #c9bbff;
+  --accent-soft: rgba(139, 77, 255, .2);
+  --accent-soft-hover: rgba(139, 77, 255, .32);
+  --accent-line: rgba(167, 139, 255, .42);
+  --focus: #fff;
+
+  /* Status. Live is the broadcast light; green stays for plain success. */
+  --live: #ff4f9a;
+  --live-soft: rgba(255, 79, 154, .16);
+  --green: #4be3a4;
+  --green-soft: rgba(75, 227, 164, .13);
+  --green-line: rgba(75, 227, 164, .3);
+  --warning: #ffc861;
+  --warning-soft: rgba(255, 200, 97, .14);
+  --red: #ff8f9c;
+  --red-soft: rgba(255, 143, 156, .13);
+  --red-line: rgba(255, 143, 156, .38);
+
+  /* The primary action is a white pill with black ink. */
+  --cta: #fff;
+  --cta-hover: #e4e4ee;
+  --cta-ink: #08080c;
+
+  --toggle-off: rgba(255, 255, 255, .16);
+  --toggle-on: var(--brand);
+
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-xl: 28px;
+
+  --shadow-raised: 0 18px 40px -18px rgba(0, 0, 0, .7);
+  --shadow-float: 0 30px 80px -24px rgba(0, 0, 0, .85);
+
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', sans-serif;
+  --display: 'Segoe UI Variable Display', 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', sans-serif;
+  --mono: ui-monospace, 'Cascadia Code', 'SF Mono', 'SFMono-Regular', Consolas, monospace;
+
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Aurora: the idle light of the room, drawn from the brand gradient. Pages place it. */
+@keyframes aurora-drift {
+  from { transform: translate3d(-4%, -2%, 0) rotate(0deg) scale(1); }
+  to { transform: translate3d(5%, 3%, 0) rotate(8deg) scale(1.12); }
+}
+@keyframes live-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 79, 154, .55); }
+  60% { box-shadow: 0 0 0 6px rgba(255, 79, 154, 0); }
+}

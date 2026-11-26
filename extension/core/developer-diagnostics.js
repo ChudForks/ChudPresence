@@ -85,6 +85,14 @@ function formatSnapshot(record, { finalPresenceIntent, grantedOrigins, selection
     `Status: ${record.status || 'unknown'} · enabled ${record.enabled === true ? 'yes' : 'no'} · API v${record.apiVersion ?? 'unknown'}`,
     `Frame scope: ${record.frames || 'top'}`,
     ...(record.compatibilityStatus ? [`Compatibility: ${record.compatibilityStatus}`] : []),
+    ...(record.missingFeatures ? [`Off until ChudPresence v${record.missingFeatures.recommendedVersion}: ${
+      (Array.isArray(record.missingFeatures.features) && record.missingFeatures.features.length
+        ? record.missingFeatures.features.map((feature) => `${feature.name} (v${feature.minExtensionVersion})`).join(', ')
+        : 'unnamed features')}`] : []),
+    ...(Array.isArray(record.ignoredFields) && record.ignoredFields.length
+      ? [`Metadata fields this version keeps but does not use:\n${origins(record.ignoredFields)}`] : []),
+    ...(Array.isArray(record.ignoredReportFields) && record.ignoredReportFields.length
+      ? [`Report fields this version left out:\n${origins(record.ignoredReportFields)}`] : []),
     `Source and provenance:\n${indented(json(record.source))}`,
     `Declared website origins:\n${origins(record.matches)}`,
     `Declared network origins:\n${origins(record.network)}`,

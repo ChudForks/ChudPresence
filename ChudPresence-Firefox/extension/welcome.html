@@ -6,12 +6,13 @@
     <meta name="color-scheme" content="dark" />
     <title>Set up ChudPresence</title>
     <link rel="icon" href="icons/icon32.png" />
+    <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="activities.css" />
     <link rel="stylesheet" href="welcome.css" />
   </head>
   <body>
     <header class="app-header setup-header">
-      <a class="brand" href="popup.html"><img src="icons/icon48.png" alt="" /><strong>ChudPresence</strong><span class="header-label">SETUP</span></a>
+      <a class="brand" href="activities.html?view=discover"><img src="icons/icon48.png" alt="" /><strong>ChudPresence</strong><span class="header-label">SETUP</span></a>
       <a class="documentation-link" href="activities.html">Activity Library <span aria-hidden="true">↗</span></a>
     </header>
     <main class="setup-shell">
@@ -57,7 +58,7 @@
                   <div class="permission-scope"><span class="feature-icon feature-shield" aria-hidden="true"></span><span>Activities run on the websites you approve.</span></div>
                 </div>
                 <button class="button primary panel-action" id="enable-activities" type="button" disabled>Checking permission…</button>
-                <p class="step-hint">Use desktop Firefox 153 or newer. Your Services list stays empty until Activities are enabled; the included YouTube Activity is then added automatically.</p>
+                <p class="step-hint">Use desktop Firefox 153 or newer. Your Activities list stays empty until Activities are enabled; the included YouTube Activity is then added automatically.</p>
               </div>
             </section>
             <section class="setup-panel setup-step" id="discord-step" aria-labelledby="discord-title" hidden>
@@ -78,7 +79,7 @@
                 <div class="step-heading"><h2 id="activity-title" tabindex="-1">Try your first Activity.</h2><span class="step-state" id="activity-state">Next</span></div>
                 <p class="panel-lead" id="activity-description">YouTube is included, so you can try it without downloading anything else. Enable Activities to get it ready.</p>
                 <div class="first-activity"><img src="default-activities/youtube/icon.png" alt="" /><div><strong>YouTube</strong><span>Your first Activity · Included</span></div><button class="button secondary" id="try-youtube" type="button" disabled>Open YouTube <span aria-hidden="true">↗</span></button></div>
-                <ol class="try-instructions"><li>Play a YouTube video.</li><li>Open ChudPresence from Firefox’s Extensions menu (the puzzle piece).</li><li>Check your <strong>Local presence preview</strong>. If it stays blank, reload the video’s tab.</li></ol>
+                <ol class="try-instructions"><li>Play a YouTube video.</li><li>Open ChudPresence from Firefox’s Extensions menu (the puzzle piece).</li><li>The video appears at the top of the popup. If it stays blank, reload the video’s tab.</li></ol>
                 <div class="finish-note"><strong id="finish-title">Ready when you are.</strong><p id="finish-description">Enable Activities to finish. You can connect Discord later.</p></div>
                 <a class="more-activities" href="activities.html">Find your next favorite in the Activity Library <span aria-hidden="true">↗</span></a>
                 <p class="step-hint">Choose <strong>Refresh catalog</strong> in the Library, approve catalog access, then review website access for each Activity you install.</p>

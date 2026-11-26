@@ -5,12 +5,18 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark" />
     <title>Activity Library · ChudPresence</title>
-    <link rel="stylesheet" href="activities.css" />
+    <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="activity-sites.css" />
+    <link rel="stylesheet" href="library.css" />
   </head>
   <body>
+    <div class="ambient" id="library-ambient" aria-hidden="true">
+      <i class="aurora aurora-a"></i><i class="aurora aurora-b"></i><i class="aurora aurora-c"></i>
+      <img class="ambient-light" id="ambient-a" alt="" /><img class="ambient-light" id="ambient-b" alt="" />
+      <i class="ambient-grid"></i>
+    </div>
     <header class="app-header">
-      <a class="brand workspace-mark" href="popup.html" aria-label="ChudPresence home">
+      <a class="brand workspace-mark" href="activities.html?view=discover" aria-label="ChudPresence home">
         <span class="brand-logo"><img src="icons/icon48.png" alt="" /></span>
         <strong>ChudPresence</strong>
       </a>
@@ -27,13 +33,25 @@
     </header>
 
     <main class="shell">
-      <header class="workspace-header">
+      <header class="workspace-header" id="library-hero">
         <div class="workspace-title">
-          <h1>Activity Library</h1>
-          <p>Install and manage Activities for your browser.</p>
+          <h1><span class="title-line"><span>Activity</span></span> <span class="title-line"><span class="title-accent">Library</span></span></h1>
+          <p class="hero-lead">Library of all the activities you can publish to Discord. If you have feedback, requests, or bug reports, join the <a href="https://discord.gg/Ju39zqdnTq" target="_blank" rel="noopener">Discord</a>.</p>
           <div class="workspace-actions"><button class="button secondary refresh-button" id="refresh-catalog" type="button"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 8a6 6 0 1 0 0 5M16 3v5h-5"/></svg>Refresh catalog</button><span class="muted" id="catalog-age"></span></div>
+          <dl class="hero-stats">
+            <div class="hero-stat"><dt>In the catalog</dt><dd id="stat-catalog">0</dd></div>
+            <div class="hero-stat"><dt>Installed</dt><dd id="stat-installed">0</dd></div>
+            <div class="hero-stat" id="stat-active-card"><dt>Active now</dt><dd id="stat-active">0</dd></div>
+          </dl>
         </div>
-        <div class="hero-art" aria-hidden="true"><div class="hero-wall" id="hero-wall"></div></div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="orbit">
+            <i class="orbit-ring"></i><i class="orbit-ring"></i><i class="orbit-ring"></i>
+            <i class="orbit-pulse"></i><i class="orbit-pulse"></i>
+            <span class="orbit-core"><img src="icons/icon128.png" alt="" /></span>
+            <div class="hero-wall" id="hero-wall"></div>
+          </div>
+        </div>
       </header>
 
       <section class="firefox-setup-notice" id="firefox-setup-notice" aria-labelledby="firefox-setup-title" hidden>
@@ -48,7 +66,7 @@
       <section class="view" id="discover-view" role="tabpanel" aria-labelledby="tab-discover" tabindex="0">
         <h2 class="visually-hidden" id="discover-title">Discover Activities</h2>
         <div class="filters">
-          <label class="search"><span class="visually-hidden">Search Activities</span><input id="search" type="search" placeholder="Search by name, website, or keyword" autocomplete="off" /></label>
+          <label class="search"><span class="visually-hidden">Search Activities</span><input id="search" type="search" placeholder="Search by name, website, or keyword" autocomplete="off" /><kbd class="search-key" aria-hidden="true">/</kbd></label>
           <label class="category-filter"><span class="visually-hidden">Filter by category</span><select id="category-filter"><option value="all">All categories</option></select></label>
           <div class="layout-controls" role="group" aria-label="Catalog layout"><button id="layout-grid" class="layout-button is-active" type="button" aria-label="Grid view" aria-pressed="true" title="Grid view"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="12" y="3" width="5" height="5" rx="1"/><rect x="3" y="12" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/></svg></button><button id="layout-list" class="layout-button" type="button" aria-label="List view" aria-pressed="false" title="List view"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4h10M7 10h10M7 16h10M3 4h.01M3 10h.01M3 16h.01"/></svg></button></div>
         </div>
@@ -95,8 +113,8 @@
           </section>
           <section class="local-package" aria-labelledby="local-package-title">
           <h3 id="local-package-title">Load a local Activity</h3>
-          <p>Select an Activity's <code>metadata.json</code> and <code>activity.js</code> together. Add <code>icon.png</code> if its metadata declares an icon. Local Activities stay on this device.</p>
-          <label class="file-picker">Activity files<input id="local-files" type="file" accept=".json,.js,.png,application/json,text/javascript,image/png" multiple /></label>
+          <p>Select an Activity's <code>metadata.json</code> and <code>activity.js</code> together. Add <code>icon.png</code> if its metadata declares an icon, and its banner image if it has one. Local Activities stay on this device.</p>
+          <label class="file-picker">Activity files<input id="local-files" type="file" accept=".json,.js,.png,.jpg,.webp,application/json,text/javascript,image/png,image/jpeg,image/webp" multiple /></label>
           <div class="selected-files" id="selected-files">Choose both required files to continue.</div>
           <button class="button primary" id="load-local" type="button" disabled>Load local Activity</button>
           <div class="notice" id="developer-notice" role="status"></div>
@@ -135,6 +153,21 @@
         <div class="dialog-actions">
           <button class="button secondary" id="close-user-scripts-dialog" type="button">Close</button>
           <button class="button primary" id="open-extension-details" type="button">Open browser Extensions</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="user-scripts-dialog missing-features-dialog" id="missing-features-dialog" aria-labelledby="missing-features-title" aria-describedby="missing-features-summary">
+      <div class="dialog-content">
+        <span class="dialog-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></svg></span>
+        <span class="eyebrow" id="missing-features-eyebrow">Works with this version</span>
+        <h2 id="missing-features-title">Some features need a newer ChudPresence</h2>
+        <p id="missing-features-summary"></p>
+        <div id="missing-features-list"></div>
+        <p>They turn on once ChudPresence updates. You do not need to reinstall the Activity.</p>
+        <div class="dialog-actions">
+          <button class="button secondary" id="cancel-missing-features" type="button">Not now</button>
+          <button class="button primary" id="confirm-missing-features" type="button">Install anyway</button>
         </div>
       </div>
     </dialog>

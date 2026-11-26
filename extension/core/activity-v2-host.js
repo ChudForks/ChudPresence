@@ -47,7 +47,12 @@ function watch(session, startup = false) {
 function touch(session) {
   clearTimeout(session.inactivity);
   session.inactivity = setTimeout(() => {
-    stop(session.key, 'Activity sandbox worker stopped after inactivity.');
+    if (sessions.get(session.key) !== session) return;
+    // A page that stops sending snapshots, such as a tab the browser froze
+    // in the background, has not failed. Report the expiry separately from
+    // errors so the service worker can let its next snapshot start afresh.
+    stop(session.key);
+    post({ type: 'expired', key: session.key });
   }, INACTIVITY_MS);
 }
 

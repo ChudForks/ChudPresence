@@ -28,7 +28,18 @@ const STRUCTURAL_PSEUDOS = new Set([
 const SELECTOR_PSEUDOS = new Set(['is', 'where', 'not', 'has']);
 const NTH_PSEUDOS = new Set(['nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type']);
 const BLOCKED_TAGS = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'FORM', 'IFRAME', 'OBJECT', 'EMBED']);
-const SENSITIVE_PART = /(?:^|[\s_:\-.])(?:auth|authentication|authorization|login|signin|sign-in|signup|sign-up|password|passwd|passphrase|credential|credentials|secret|secrets|token|tokens|csrf|xsrf|otp|totp|payment|billing|creditcard|credit-card|checkout|session|sessions|api[\s_-]?key|private[\s_-]?key|bearer|jwt|cookie|nonce)(?:$|[\s_:\-.])/i;
+const MAX_TITLE_LENGTH = 512;
+const SETTING_ID = /^[a-z][A-Za-z0-9_-]{0,63}$/;
+// Names that say what a page or container is for, and names of secret values.
+// Both mark a container anywhere in the page. On <html> and <body> a value name
+// is usually a page-wide flag (design "tokens", a cookie banner), so there it
+// marks the page only as a whole name, never as one part of a longer name.
+const PURPOSE_NAMES = 'auth|authentication|authorization|login|signin|sign-in|signup|sign-up|password|passwd|passphrase|credential|credentials|otp|totp|payment|billing|creditcard|credit-card|checkout|session|sessions';
+const VALUE_NAMES = 'secret|secrets|token|tokens|csrf|xsrf|api[\\s_-]?key|private[\\s_-]?key|bearer|jwt|cookie|nonce';
+const namePart = (names) => new RegExp(`(?:^|[\\s_:\\-.])(?:${names})(?:$|[\\s_:\\-.])`, 'i');
+const SENSITIVE_PART = namePart(`${PURPOSE_NAMES}|${VALUE_NAMES}`);
+const ROOT_PURPOSE_PART = namePart(PURPOSE_NAMES);
+const ROOT_VALUE_NAME = new RegExp(`(?:^|\\s)(?:${VALUE_NAMES})(?:$|\\s)`, 'i');
 
 function fail(message) { throw new TypeError(`Activity V2 pageAccess ${message}`); }
 
@@ -172,7 +183,7 @@ export function validateActivityV2Selector(value) {
 
 export function validateActivityV2PageAccess(value = {}) {
   plainObject(value, 'declaration');
-  allowedFields(value, ['selectors', 'media', 'url', 'queryParameters', 'mediaScopes'], 'declaration');
+  allowedFields(value, ['selectors', 'media', 'url', 'title', 'queryParameters', 'mediaScopes'], 'declaration');
   const declarations = value.selectors === undefined ? {} : plainObject(value.selectors, 'selectors');
   const entries = Object.entries(declarations);
   if (entries.length > MAX_CAPTURES) fail(`allows at most ${MAX_CAPTURES} named captures.`);
@@ -210,6 +221,16 @@ export function validateActivityV2PageAccess(value = {}) {
     if (value[field] !== undefined && typeof value[field] !== 'boolean') fail(`${field} must be boolean.`);
   }
   const normalized = { selectors, media: value.media === true, url: value.url === true };
+  if (value.title === true) normalized.title = true;
+  else if (value.title !== undefined && value.title !== false) {
+    // A gated title names the Activity's own boolean setting. The host releases
+    // the title only while the user has that setting on; see gateActivityV2Snapshot.
+    if (typeof value.title !== 'object') fail('title must be boolean or name a setting.');
+    const gate = plainObject(value.title, 'title');
+    allowedFields(gate, ['setting'], 'title');
+    if (typeof gate.setting !== 'string' || !SETTING_ID.test(gate.setting)) fail('title setting must be the ID of a boolean Activity setting.');
+    normalized.title = { setting: gate.setting };
+  }
   if (value.mediaScopes !== undefined) {
     if (!normalized.media) fail('mediaScopes requires media: true.');
     const scopes = plainObject(value.mediaScopes, 'mediaScopes');
@@ -254,8 +275,10 @@ function tag(element) { return String(element?.tagName || '').toUpperCase(); }
 function attr(element, name) { return element?.getAttribute?.(name) ?? null; }
 function parent(element) { return element?.parentElement || element?.getRootNode?.()?.host || null; }
 function markedSensitive(element) {
-  const description = [attr(element, 'id'), attr(element, 'class'), attr(element, 'name'), attr(element, 'autocomplete'), attr(element, 'role')].filter(Boolean).join(' ');
-  return SENSITIVE_PART.test(description.replace(/([a-z])([A-Z])/g, '$1 $2')) ||
+  const names = [attr(element, 'id'), attr(element, 'class'), attr(element, 'name'), attr(element, 'autocomplete'), attr(element, 'role')].filter(Boolean).join(' ');
+  const description = names.replace(/([a-z])([A-Z])/g, '$1 $2');
+  const root = tag(element) === 'BODY' || tag(element) === 'HTML';
+  return (root ? ROOT_PURPOSE_PART.test(description) || ROOT_VALUE_NAME.test(names) : SENSITIVE_PART.test(description)) ||
     attr(element, 'contenteditable') !== null && attr(element, 'contenteditable') !== 'false' ||
     attr(element, 'role') === 'textbox';
 }
@@ -620,6 +643,35 @@ function collectMedia(document, access, context) {
   return finish();
 }
 
+// The title shown on the browser tab: the top document's only, as one bounded,
+// sanitized line. A framed document's title is never shown to the user.
+function pageTitle(document) {
+  try {
+    const view = document.defaultView;
+    if (!view || view.top !== view || typeof document.title !== 'string') return '';
+    const line = document.title.slice(0, MAX_TEXT_LENGTH).replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim();
+    return publicString(line, document).slice(0, MAX_TITLE_LENGTH).trim();
+  } catch { return ''; }
+}
+
+/**
+ * Release setting-gated reads. The background host calls this with the user's
+ * current Activity settings before a snapshot reaches the sandbox, so package
+ * code never receives a gated title the user has not switched on. An undeclared
+ * or non-string title is dropped as well.
+ */
+export function gateActivityV2Snapshot(pageAccess, settings, snapshot) {
+  const page = snapshot?.page;
+  if (!page || typeof page !== 'object' || Array.isArray(page) || !Object.hasOwn(page, 'title')) return snapshot;
+  const title = pageAccess?.title;
+  const setting = title && typeof title === 'object' ? title.setting : undefined;
+  const released = title === true || typeof setting === 'string' && Boolean(settings) &&
+    typeof settings === 'object' && Object.hasOwn(settings, setting) && settings[setting] === true;
+  if (released && typeof page.title === 'string' && page.title.length <= MAX_TITLE_LENGTH) return snapshot;
+  const { title: withheld, ...rest } = page;
+  return { ...snapshot, page: rest };
+}
+
 /** Produce a fresh, bounded, data-only snapshot using the host-approved declaration. */
 export function collectActivityV2Snapshot(pageAccess, document = globalThis.document) {
   const access = validateActivityV2PageAccess(pageAccess);
@@ -637,6 +689,10 @@ export function collectActivityV2Snapshot(pageAccess, document = globalThis.docu
       snapshot.page.origin = parsed.origin;
       snapshot.page.pathname = parsed.pathname;
     }
+  }
+  if (access.title) {
+    const title = pageTitle(document);
+    if (title) snapshot.page.title = title;
   }
   if (access.queryParameters) {
     const query = {};

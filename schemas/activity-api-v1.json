@@ -8,8 +8,14 @@
     "metadataBytes": 65536,
     "reportBytes": 16384,
     "sourceBytes": 524288,
-    "iconBytes": 262144
+    "iconBytes": 262144,
+    "bannerBytes": 262144
   },
+  "bannerFiles": [
+    "banner.png",
+    "banner.jpg",
+    "banner.webp"
+  ],
   "metadataSchema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://github.com/ChudForks/ChudPresence-Activities/blob/main/schemas/activity.schema.json",
@@ -49,8 +55,49 @@
         "minimum": 1
       },
       "minExtensionVersion": {
+        "description": "The earliest ChudPresence that runs this Activity. Earlier versions refuse to install or run it.",
         "type": "string",
         "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+      },
+      "recommendedExtensionVersion": {
+        "description": "The ChudPresence version in which every feature of this Activity works, newer than minExtensionVersion. Versions from minExtensionVersion up to it run the Activity without the features it lacks, and say so before installing. Requires extension 2.2.0 and minExtensionVersion 2.2.0 or newer. Defaults to the newest optionalFeatures version.",
+        "type": "string",
+        "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+      },
+      "optionalFeatures": {
+        "description": "Features of this Activity that need a newer ChudPresence than minExtensionVersion. An earlier version runs the Activity without them and names them before installing. Requires extension 2.2.0 and minExtensionVersion 2.2.0 or newer.",
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 16,
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "minExtensionVersion"
+          ],
+          "properties": {
+            "name": {
+              "description": "What people know the feature as, such as the setting it adds. Unique within the Activity.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "\\S"
+            },
+            "description": {
+              "description": "What the feature does, shown with its name while it is unavailable.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160,
+              "pattern": "\\S"
+            },
+            "minExtensionVersion": {
+              "description": "The earliest ChudPresence with this feature. Newer than the Activity's minExtensionVersion and no newer than recommendedExtensionVersion.",
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+            }
+          }
+        }
       },
       "author": {
         "type": "object",
@@ -364,6 +411,40 @@
                 "pattern": "\\S"
               }
             }
+          },
+          "hiddenOptions": {
+            "description": "ChudPresence presence options this Activity never uses, left out of its settings. Requires extension 2.2.0.",
+            "type": "array",
+            "maxItems": 5,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "showPaused",
+                "statusDisplay",
+                "showArtwork",
+                "showTimestamps",
+                "showButtons"
+              ]
+            }
+          },
+          "alternativeDisplay": {
+            "description": "Declares that this Activity sends alternativeDisplay lines with its reports, so its settings offer an Alternative display switch. The label and description say what this Activity's alternative layout shows. Requires extension 2.2.0.",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "S"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "S"
+              }
+            }
           }
         }
       },
@@ -400,6 +481,13 @@
               "streaming",
               "generic"
             ]
+          },
+          "logo": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "maxLength": 256,
+            "description": "Public HTTPS address of the Activity's logo, shown in its Discord presence when there is no usable artwork, such as with Artwork off. Requires extension 2.2.0."
           }
         }
       },
@@ -567,6 +655,104 @@
           "hideState": {
             "type": "boolean",
             "description": "Omit the second text line, including fallback text and playback markers. Requires extension 2.0.3."
+          },
+          "statusFields": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              },
+              "artist": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              },
+              "track": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              }
+            },
+            "description": "Status line for each saved Status display choice (app, artist, track) in this report. statusDisplayOverride takes precedence. Requires extension 2.2.0."
+          }
+        }
+      },
+      "alternativeDisplay": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Lines for this Activity's alternative layout, used in place of display while the person has Alternative display on. Each Activity decides what they hold. Fields left out are not taken from display. Requires extension 2.2.0 and settingsUi.alternativeDisplay.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "S",
+            "description": "Replaces the Activity name in Discord's heading, such as Watching <name>."
+          },
+          "details": {
+            "$ref": "#/$defs/text"
+          },
+          "detailsUrl": {
+            "$ref": "#/$defs/httpsUrl"
+          },
+          "state": {
+            "$ref": "#/$defs/text"
+          },
+          "stateUrl": {
+            "$ref": "#/$defs/httpsUrl"
+          },
+          "statusDisplayOverride": {
+            "enum": [
+              "name",
+              "details",
+              "state"
+            ],
+            "description": "Per-report status line that takes precedence over the saved display preference. Requires extension 2.0.3."
+          },
+          "hideState": {
+            "type": "boolean",
+            "description": "Omit the second text line, including fallback text and playback markers. Requires extension 2.0.3."
+          },
+          "statusFields": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "app": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              },
+              "artist": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              },
+              "track": {
+                "enum": [
+                  "name",
+                  "details",
+                  "state"
+                ]
+              }
+            },
+            "description": "Status line for each saved Status display choice (app, artist, track) in this report. statusDisplayOverride takes precedence. Requires extension 2.2.0."
+          },
+          "largeText": {
+            "$ref": "#/$defs/text",
+            "description": "Replaces artwork.largeText, the text shown when hovering over the artwork. On a watching card, Discord shows it as a line only when it reads like Season 2, Episode 5, shortened to S2E5. An empty string hides it."
           }
         }
       },

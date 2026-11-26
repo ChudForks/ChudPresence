@@ -1,3 +1,120 @@
+# ChudPresence 2.2.0
+
+- You can connect several Discord accounts and switch which one shares your
+  activity from the popup, without signing in again. Switching removes your
+  presence from the previous account first. Settings lists your saved
+  accounts so you can use, add, or remove them. An existing connection
+  becomes the first saved account. Accounts show their Discord profile
+  picture, or their initial when there is no custom avatar.
+- Experimental: **Publish to all accounts** in Settings shares your
+  activity on every saved Discord account at once, not just the active
+  one. It is off by default. Settings shows whether each account is
+  sharing. Closing the browser clears the other accounts too, as it does
+  the active one.
+- With ChudPresence Link 0.5 or newer, your saved
+  accounts keep working while linked. Accounts signed in to a Discord app on
+  your PC (Discord, PTB, or Canary) share through Link, and the others keep
+  sharing directly, so **Publish to all accounts** and switching accounts no
+  longer pause while Link publishes. Each account's own session is removed
+  before Link takes it, and Link confirms it cleared an account before
+  ChudPresence shares on it again, so no account shows your activity twice.
+  Settings marks the accounts sharing through Link. Older Link versions keep
+  the previous behavior.
+- Firefox: closing the browser clears your Discord activity again. Recent
+  Firefox versions drop an extension's requests once the browser starts to
+  quit, so the activity stayed until Discord expired it or you opened the
+  page again. ChudPresence now clears it as the page is about to close.
+- Each Activity's settings are now in one place. Its card under the popup's
+  **Settings** and its page in the Activity Library show the same panel: its
+  servers when it uses them, Discord presence options such as
+  **Show while paused** and **Artwork**, then any settings the Activity adds
+  itself. Before, the popup showed only the presence options and the Library
+  only the Activity's own settings. Settings stay editable while an Activity
+  is turned off, so you can choose them before it first runs.
+- Activities can include a banner image. The Activity Library shows it on the
+  Activity's card and across the heading of its page. Banners are optional:
+  an Activity without one looks as it did before.
+- Banners from the catalog are verified against the catalog's integrity hash
+  and kept on this device with the installed Activity. Local packages can
+  include one from the Developer view.
+- Updated the bundled YouTube Activity to 1.1.0, which adds a banner, names
+  its own logo, and shows browsing: the section you are in, such as
+  Subscriptions or Searching YouTube (never the search text), or the
+  channel you are viewing. **Show while browsing YouTube** in its settings
+  turns this off.
+- Sandboxed (V2) Activities can ask to read the page title, the text on the
+  browser tab. An Activity can tie this to one of its own settings, and then
+  ChudPresence only hands it the title while you have that setting on. The
+  Activity Library lists the title under **Declared page access** and names
+  the setting.
+- Activities can choose which line each **Status display** choice shows. For
+  example, a movie whose second line is its release year can show the movie
+  title, not the year, when you pick the series or artist choice.
+- Activities can offer an **Alternative display**: a second layout you can
+  switch on in the Activity's settings. Each Activity decides what it shows and
+  describes it next to the switch. The Crunchyroll Activity uses it to show
+  "Watching" with the series name, then the episode, then its season part and
+  episode number. The switch only appears for Activities that offer one, and it
+  is off by default.
+- Activities no longer repeat ChudPresence's presence options as settings of
+  their own. Anikoto, Crunchyroll, Disney+, Hulu, SoundCloud, and YouTube
+  Music each had a **Show artwork** switch beside **Artwork**, and their
+  next versions remove it. Until those are published, the versions in the
+  catalog still install and work: their settings show **Artwork** alone, and
+  it turns their own switch on and off with it. If you had turned theirs off,
+  **Artwork** starts off for that Activity, so its artwork stays hidden, and
+  updating keeps your choice. Activities made for ChudPresence 2.2.0 or newer
+  that repeat one of these options cannot be installed or updated.
+- When there is no artwork to show, Discord now shows the Activity's own
+  logo, such as the Netflix logo for Netflix, instead of ChudPresence's.
+  That covers **Artwork** switched off, a title with no artwork, and an
+  image Discord cannot use, such as an address too long for it, which
+  before could stop the presence from appearing at all. Every official
+  Activity with an **Artwork** switch now names its logo, so this works
+  however the Activity was installed; others fall back to their icon from
+  the catalog. A local package that names no logo still shows no artwork.
+  These Activity versions need ChudPresence 2.2.0. The popup's now-playing
+  card shows the same logo when the Activity sends no artwork of its own,
+  such as while browsing, instead of an empty frame.
+- An Activity can now hide presence options it never uses. With their latest
+  versions, ChatGPT, Claude, Gemini, Grok, and Google no longer show
+  **Show while paused**, since they never pause, and Google and Prime Video
+  no longer show **Action buttons**, since they send none. ChatGPT, Claude,
+  Gemini, Grok, Google, and Instagram no longer show **Artwork** either,
+  since their artwork is always their logo. A hidden option keeps its saved
+  value.
+- An Activity in the catalog that this version cannot read, such as one built
+  for a newer ChudPresence, no longer stops the rest of the catalog from
+  loading. It is listed as requiring a newer version and cannot be installed
+  until you update; every other Activity installs as usual.
+- Activities built for a newer ChudPresence can still run on this one,
+  without the features this version lacks. An Activity can name the version
+  it needs at minimum and the version where everything works. In between, its
+  Library page lists the features that stay off, and installing it asks first.
+  Those features turn on once ChudPresence updates, without reinstalling the
+  Activity. Below its minimum, an Activity still cannot be installed.
+- Fixed sandboxed Activities reading nothing from the page on sites whose
+  `<body>` carries a design flag such as `enable-spacing-tokens` or
+  `cookie-consent-open`. Sign-in, checkout, and payment pages stay unreadable,
+  and so does any part of a page marked as holding secrets.
+- ChudPresence sends far fewer requests to Discord, so Discord rate limits it
+  less often. A new song, episode, or video, a pause, or a seek still shows on
+  Discord right away. An activity that has not changed is no longer sent again
+  every few seconds; it is refreshed every five minutes so it stays visible.
+  When an update fails, ChudPresence retries after a short wait that grows
+  with each failure, up to five minutes, instead of on every update, and the
+  status shows when it will try again. The retry sends whatever is playing by
+  then. If Discord refused that activity itself, a different one, such as the
+  next song, does not wait. **Publish to all accounts** follows the same rules
+  for each account.
+- Sandboxed (V2) Activities start again on their own after a tab has been
+  quiet. When a page sends ChudPresence nothing for two minutes, for example
+  a paused video in a background tab the browser has frozen, its Discord
+  activity is still cleared. When the page wakes up, the Activity now runs
+  again and shows on Discord only if it has something to show, as it would
+  after a reload. Before, it stayed stopped in that tab until you reloaded the
+  page. An Activity that stops with an error still waits for a reload.
+
 # ChudPresence 2.1.3
 
 - Setup and Activity Library guidance now use Chrome, Brave, or Edge names

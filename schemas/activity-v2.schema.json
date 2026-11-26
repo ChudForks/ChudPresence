@@ -36,8 +36,49 @@
       "const": 2
     },
     "minExtensionVersion": {
+      "description": "The earliest ChudPresence that runs this Activity. Earlier versions refuse to install or run it.",
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "recommendedExtensionVersion": {
+      "description": "The ChudPresence version in which every feature of this Activity works, newer than minExtensionVersion. Versions from minExtensionVersion up to it run the Activity without the features it lacks, and say so before installing. Requires extension 2.2.0 and minExtensionVersion 2.2.0 or newer. Defaults to the newest optionalFeatures version.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "optionalFeatures": {
+      "description": "Features of this Activity that need a newer ChudPresence than minExtensionVersion. An earlier version runs the Activity without them and names them before installing. Requires extension 2.2.0 and minExtensionVersion 2.2.0 or newer.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "minExtensionVersion"
+        ],
+        "properties": {
+          "name": {
+            "description": "What people know the feature as, such as the setting it adds. Unique within the Activity.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "pattern": "\\S"
+          },
+          "description": {
+            "description": "What the feature does, shown with its name while it is unavailable.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160,
+            "pattern": "\\S"
+          },
+          "minExtensionVersion": {
+            "description": "The earliest ChudPresence with this feature. Newer than the Activity's minExtensionVersion and no newer than recommendedExtensionVersion.",
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+          }
+        }
+      }
     },
     "author": {
       "type": "object",
@@ -351,6 +392,40 @@
               "pattern": "\\S"
             }
           }
+        },
+        "hiddenOptions": {
+          "description": "ChudPresence presence options this Activity never uses, left out of its settings. Requires extension 2.2.0.",
+          "type": "array",
+          "maxItems": 5,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "showPaused",
+              "statusDisplay",
+              "showArtwork",
+              "showTimestamps",
+              "showButtons"
+            ]
+          }
+        },
+        "alternativeDisplay": {
+          "description": "Declares that this Activity sends alternativeDisplay lines with its reports, so its settings offer an Alternative display switch. The label and description say what this Activity's alternative layout shows. Requires extension 2.2.0.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80,
+              "pattern": "S"
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120,
+              "pattern": "S"
+            }
+          }
         }
       }
     },
@@ -387,6 +462,13 @@
             "streaming",
             "generic"
           ]
+        },
+        "logo": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "maxLength": 256,
+          "description": "Public HTTPS address of the Activity's logo, shown in its Discord presence when there is no usable artwork, such as with Artwork off. Requires extension 2.2.0."
         }
       }
     },
@@ -405,6 +487,29 @@
         "media": {
           "type": "boolean",
           "default": false
+        },
+        "title": {
+          "description": "The top document title as shown on the browser tab (extension 2.2.0). true always reads it; an object releases it only while the named boolean Activity setting is on.",
+          "oneOf": [
+            {
+              "type": "boolean",
+              "default": false
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "setting"
+              ],
+              "properties": {
+                "setting": {
+                  "type": "string",
+                  "pattern": "^[a-z][A-Za-z0-9_-]{0,63}$",
+                  "description": "ID of one of this Activity's own boolean settings. Checked by runtime validation."
+                }
+              }
+            }
+          ]
         },
         "queryParameters": {
           "type": "array",

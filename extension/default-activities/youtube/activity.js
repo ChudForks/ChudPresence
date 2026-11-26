@@ -1,8 +1,24 @@
+const YOUTUBE = 'https://www.youtube.com';
+const LOGO = 'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/main/activities/youtube/icon.png';
+// Browsing shares only the section. Search text, playlist names, and pages not listed clear.
+const SECTIONS = [
+  [/^\/$/, 'Browsing YouTube', '/'],
+  [/^\/feed\/(?:subscriptions|channels)$/, 'Browsing subscriptions', '/feed/subscriptions'],
+  [/^\/(?:feed\/(?:trending|explore|storefront|[a-z]+_destination)|gaming|podcasts)$/, 'Browsing Explore', '/feed/explore'],
+  [/^\/feed\/(?:you|library)$/, 'Browsing the library', '/feed/you'],
+  [/^\/feed\/history$/, 'Browsing watch history', '/feed/you'],
+  [/^\/(?:feed\/playlists|playlist)$/, 'Browsing playlists', '/feed/you'],
+  [/^\/results$/, 'Searching YouTube', '/'],
+];
+
 let lastSerialized = null;
 let lastSentAt = 0;
 let lastProbeAt = 0;
 let generation = 0;
 let probing = false;
+let activitySettings = { showBrowsing: true };
+let channelPage = { base: '', name: '' };
+let channelLookup = { base: '', at: -Infinity, tries: 0 };
 
 function textOf(element) {
   return (element?.textContent || '').replace(/\s+/g, ' ').trim();
@@ -248,6 +264,100 @@ function collect(page) {
   };
 }
 
+function browsingReport(details, url, button = 'Visit YouTube') {
+  return {
+    kind: 'generic',
+    focusPolicy: 'foreground',
+    media: { title: details },
+    display: { details, detailsUrl: url, statusDisplayOverride: 'name', hideState: true },
+    artwork: { large: LOGO, largeText: 'YouTube' },
+    buttons: [{ label: button, url }],
+  };
+}
+
+// A channel address names its handle or ID. Custom /c/ and /user/ addresses name neither.
+function channelRoute(path) {
+  const handle = path.match(/^\/(@[^/]+)(?:\/|$)/)?.[1];
+  if (handle) {
+    try {
+      return { handle: decodeURIComponent(handle).toLowerCase(), base: `/${handle}` };
+    } catch {
+      return null;
+    }
+  }
+  const id = path.match(/^\/channel\/(UC[\w-]{22})(?:\/|$)/)?.[1];
+  return id ? { id, base: `/channel/${id}` } : null;
+}
+
+// This function is self-contained because V1 executes it in the page MAIN world.
+// The shown channel page and the first page loaded each keep a channel record.
+function readChannelPages() {
+  const records = [];
+  const add = (data) => {
+    const channel = data?.metadata?.channelMetadataRenderer;
+    if (!channel || records.length >= 4) return;
+    records.push({
+      title: String(channel.title || '').slice(0, 256),
+      vanity: String(channel.vanityChannelUrl || '').slice(0, 512),
+      id: String(channel.externalId || '').slice(0, 64),
+    });
+  };
+  try {
+    for (const element of document.querySelectorAll('ytd-browse')) {
+      if (!element.hasAttribute('hidden')) add(element.data);
+    }
+    add(window.ytInitialData);
+  } catch {
+    // YouTube replaces its page data while it navigates.
+  }
+  return records;
+}
+
+function channelRecordMatches(route, record) {
+  if (!record?.title) return false;
+  if (route.id) return record.id === route.id;
+  try {
+    const handle = new URL(record.vanity).pathname.split('/')[1] || '';
+    return decodeURIComponent(handle).toLowerCase() === route.handle;
+  } catch {
+    return false;
+  }
+}
+
+// The tab title can still be the last page's, such as a search, so a channel is named
+// only from a page record whose handle or ID is the one in the address.
+async function channelPageName(route) {
+  if (channelPage.base === route.base) return channelPage.name;
+  if (!ChudPresence.runtime.has('pageExecute')) return '';
+  // Look again at most every two seconds, five times, until YouTube's page data changes.
+  const now = Date.now();
+  if (channelLookup.base !== route.base) channelLookup = { base: route.base, at: -Infinity, tries: 0 };
+  if (channelLookup.tries >= 5 || now - channelLookup.at < 2000) return '';
+  channelLookup.at = now;
+  channelLookup.tries += 1;
+  let records = [];
+  try { records = await ChudPresence.page.execute(readChannelPages); } catch { return ''; }
+  const record = (Array.isArray(records) ? records : []).find((item) => channelRecordMatches(route, item));
+  const name = String(record?.title || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+  if (name) channelPage = { base: route.base, name };
+  return name;
+}
+
+async function browsing() {
+  const path = location.pathname.replace(/\/+$/, '') || '/';
+  for (const [pattern, details, link] of SECTIONS) {
+    if (pattern.test(path)) return browsingReport(details, `${YOUTUBE}${link}`);
+  }
+  const route = channelRoute(path);
+  if (!route) {
+    return /^\/(?:c|user)\/[^/]+/.test(path) ? browsingReport('Browsing YouTube', `${YOUTUBE}/`) : null;
+  }
+  const name = await channelPageName(route);
+  const url = httpsUrl(`${YOUTUBE}${route.base}`);
+  return name && url ? browsingReport(`Viewing ${name}`, url, 'View channel')
+    : browsingReport('Browsing YouTube', `${YOUTUBE}/`);
+}
+
 function send(report) {
   const serialized = report ? JSON.stringify(report) : '';
   const now = Date.now();
@@ -266,11 +376,18 @@ async function tick() {
   lastProbeAt = now;
   const currentGeneration = generation;
   probing = true;
-  let page = null;
-  try { page = await playerSnapshot(); } catch { /* DOM and MediaSession remain available. */ }
-  probing = false;
+  let report = null;
+  try {
+    let page = null;
+    try { page = await playerSnapshot(); } catch { /* DOM and MediaSession remain available. */ }
+    if (ChudPresence.lifecycle.signal.aborted || currentGeneration !== generation) return;
+    report = collect(page);
+    if (!report && activitySettings.showBrowsing !== false) report = await browsing();
+  } finally {
+    probing = false;
+  }
   if (ChudPresence.lifecycle.signal.aborted || currentGeneration !== generation) return;
-  send(collect(page));
+  send(report);
 }
 
 const observer = new MutationObserver(() => { void tick(); });
@@ -290,6 +407,7 @@ function bindObserver() {
 
 function onNavigation() {
   generation += 1;
+  channelLookup = { base: '', at: -Infinity, tries: 0 };
   lastProbeAt = 0;
   lastSentAt = 0;
   lastSerialized = null;
@@ -310,6 +428,14 @@ ChudPresence.navigation.onChange(onNavigation);
 ChudPresence.media.onChange(() => { void tick(); });
 ChudPresence.dom.observe('#movie_player video, #shorts-player video, ytd-miniplayer video',
   () => { void tick(); });
+ChudPresence.settings.onChange(({ settings }) => {
+  activitySettings = { ...activitySettings, ...settings };
+  onNavigation();
+});
+ChudPresence.settings.getAll().then((settings) => {
+  activitySettings = { ...activitySettings, ...settings };
+  void tick();
+}).catch(() => {});
 document.addEventListener('yt-navigate-finish', onNavigation);
 document.addEventListener('yt-page-data-updated', onNavigation);
 document.addEventListener('ended', onEnded, true);

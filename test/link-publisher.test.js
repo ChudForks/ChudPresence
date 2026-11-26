@@ -47,6 +47,9 @@ function harness({ paired = true, onRequest, onConnect, cleanupFails = false, sa
     async suspend() { events.push('suspend'); if (cleanupFails) throw new Error('deletion failed'); headlessActive = false; },
     async publish(value) { events.push(`headless:${value?.details || 'clear'}`); headlessActive = Boolean(value); },
     async renew() { events.push('renew'); }, async connect() { await onConnect?.(); }, async disconnect() {}, async getSetup() { return {}; },
+    async switchAccount(accountId) { events.push(`switch:${accountId}`); },
+    async removeAccount(accountId) { events.push(`remove:${accountId}`); },
+    setPublishToAllAccounts(value) { events.push(`publish-all:${value}`); },
   };
   const storage = { get: async key => ({ [key]: structuredClone(local[key]) }), set: async values => Object.assign(local, structuredClone(values)) };
   const publisher = createLinkPublisher({ headless, client, storage, monotonic: () => clock, now: () => wallClock,
@@ -73,6 +76,20 @@ test('Link keeps default headless publishing and renewal when no device is paire
   assert.equal(h.publisher.status().link.transport, 'headless');
   assert.deepEqual(h.events, ['headless:Current video', 'renew']);
   assert.equal(h.timers.size, 0);
+});
+
+test('Link changes the headless account without publishing over an active local lease', async () => {
+  const h = harness();
+  await h.publisher.publish(intent, 'fixed');
+  assert.equal(h.publisher.status().link.transport, 'local');
+  const before = h.events.length;
+  await h.publisher.switchAccount('alt');
+  await h.publisher.removeAccount('main');
+  h.publisher.setPublishToAllAccounts(true);
+  assert.deepEqual(h.events.slice(before), ['switch:alt', 'remove:main', 'publish-all:true']);
+  assert.equal(h.publisher.status().link.transport, 'local');
+  assert.equal(h.headlessActive, false);
+  assert.equal(h.desktopActive, true);
 });
 
 test('Link acquires, confirms headless cleanup, then publishes local RPC in that order', async () => {
@@ -279,6 +296,36 @@ test('Link coalesces ordinary reports and a clear cancels the deferred update', 
   await h.publisher.publish(null, 'fixed', { closing: true });
   assert.equal(h.requests.filter(request => request.path === '/v1/presence').at(-1).body.intent, null);
   assert.equal([...h.timers.values()].some(timer => timer.delay === 5000), false);
+});
+
+test('Link sends a new song at once when only repeats of the shown activity came before it', async () => {
+  const h = harness();
+  const updates = () => h.requests.filter(request => request.path === '/v1/presence');
+  const playing = { ...intent, timestamps: { start: 100, end: 300 } };
+  await h.publisher.publish(playing, 'fixed');
+  // The Activity reports every 2 seconds, and recomputed timestamps drift by a second.
+  for (let report = 1; report <= 4; report++) {
+    h.advance(2000);
+    const drift = report % 2;
+    await h.publisher.publish({ ...playing, timestamps: { start: 100 + drift, end: 300 + drift } }, 'fixed');
+  }
+  assert.equal(updates().length, 2, 'a repeat only renews the lease, once 5 seconds have passed');
+  assert.equal(updates()[1].body.intent.details, 'Current video');
+  // One second after that renewal, the next song still goes out immediately.
+  h.advance(1000);
+  await h.publisher.publish({ ...intent, details: 'Next song', timestamps: { start: 108, end: 290 } }, 'fixed');
+  assert.equal(updates().length, 3);
+  assert.equal(updates()[2].body.intent.details, 'Next song');
+  // Changes are still spaced 5 seconds apart.
+  h.advance(1000);
+  await h.publisher.publish({ ...intent, details: 'Skipped again' }, 'fixed');
+  assert.equal(updates().length, 3);
+  await h.runTimer(4000);
+  assert.equal(updates().at(-1).body.intent.details, 'Skipped again');
+  // A seek of 3 seconds or more is a change, not a repeat.
+  h.advance(5000);
+  await h.publisher.publish({ ...intent, details: 'Skipped again', timestamps: { start: 140 } }, 'fixed');
+  assert.deepEqual(updates().at(-1).body.intent.timestamps, { start: 140 });
 });
 
 test('Link continues local heartbeats while the user connects a headless fallback account', async () => {

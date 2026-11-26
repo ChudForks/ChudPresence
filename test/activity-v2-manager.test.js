@@ -136,6 +136,152 @@ test('tab removal rejects queued V2 updates/reports so they cannot recreate a wo
   assert.equal(manager.lastSeen.size, 0);
 });
 
+// The manager with its real host client, an offscreen host port that records
+// what it is sent, and a connected page port that records any ABORT.
+async function sandboxFixture() {
+  const setup = fixture();
+  const { manager, api, calls } = setup;
+  api.runtime.getURL = path => `chrome-extension://test/${path}`;
+  Object.assign(manager.v2Host, { async acquireDocument() {}, async releaseDocument() {} });
+  const hostMessages = [];
+  const hostPort = { name: 'chudpresence-v2-host', sender: { url: 'chrome-extension://test/discord-cleanup.html' },
+    postMessage(value) { hostMessages.push(value); }, onMessage: { addListener() {} }, onDisconnect: { addListener() {} } };
+  assert.equal(manager.v2Host.connect(hostPort), true);
+  const pageMessages = [];
+  assert.equal(await manager.handleUserScriptConnect({
+    name: `chudpresence-activity-v2:${metadata.id}:${metadata.version}:${capability}`, sender,
+    postMessage(value) { pageMessages.push(value); }, onDisconnect: { addListener() {} },
+  }), true);
+  return {
+    ...setup, hostMessages, pageMessages,
+    clears: () => calls.filter(([kind]) => kind === 'clear').map(([, args]) => args),
+    host: value => manager.v2Host.receive(hostPort, value),
+    update: title => manager.handleUserScriptMessage(message('sandbox.update', { snapshot: { page: {}, reads: { title }, media: [] } }), sender),
+    report: (key, requestId) => manager.v2Host.receive(hostPort, { type: 'request', key, requestId, operation: 'presence.report',
+      payload: { report: { kind: 'video', media: { title: 'Video title' } } } }),
+  };
+}
+
+test('an idle-expired V2 sandbox clears its presence without aborting the page, and the next snapshot starts it afresh', async () => {
+  const sandbox = await sandboxFixture();
+  assert.equal((await sandbox.update('first')).ok, true);
+  const first = sandbox.hostMessages.at(-1);
+  assert.equal(first.source, source);
+  await sandbox.report(first.key, 1);
+  assert.equal(sandbox.hostMessages.at(-1).ok, true);
+  assert.equal(sandbox.manager.lastSeen.size, 1);
+
+  await sandbox.host({ type: 'expired', key: first.key });
+  assert.deepEqual(sandbox.clears(), [[metadata.id, 7, 'doc-7', 0, { closing: true }]]);
+  assert.equal(sandbox.manager.lastSeen.size, 0);
+  assert.deepEqual(sandbox.pageMessages, [], 'idle expiry must not abort the page bootstrap');
+  assert.equal(sandbox.manager.activityDiagnostics.get(metadata.id)?.lastError, undefined);
+  assert.deepEqual(sandbox.manager.activityLogs, []);
+
+  const resumed = await sandbox.update('second');
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.data.accepted, true);
+  const second = sandbox.hostMessages.at(-1);
+  assert.equal(second.type, 'update');
+  assert.notEqual(second.key, first.key);
+  assert.equal(second.source, source, 'a fresh sandbox receives the Activity source again');
+  assert.equal(second.snapshot.reads.title, 'second');
+  // Presence returns only when the fresh sandbox reports again.
+  assert.equal(sandbox.manager.lastSeen.size, 0);
+  await sandbox.report(second.key, 1);
+  assert.equal(sandbox.manager.lastSeen.size, 1);
+});
+
+test('a genuine V2 sandbox error still clears, aborts the page, and blocks the document until reload', async () => {
+  const sandbox = await sandboxFixture();
+  await sandbox.update('first');
+  const first = sandbox.hostMessages.at(-1);
+  await sandbox.report(first.key, 1);
+  await sandbox.host({ type: 'error', key: first.key, message: 'Activity sandbox worker stopped after an execution or resource error.' });
+  assert.deepEqual(sandbox.clears(), [[metadata.id, 7, 'doc-7', 0, { closing: true }]]);
+  assert.equal(sandbox.manager.lastSeen.size, 0);
+  assert.deepEqual(sandbox.pageMessages, [{ type: 'CHUDPRESENCE_ACTIVITY_ABORT', activityId: metadata.id,
+    activityVersion: metadata.version, reason: 'sandbox-error' }]);
+  assert.equal(sandbox.manager.activityDiagnostics.get(metadata.id).lastError.code, 'sandbox_error');
+  assert.deepEqual(sandbox.manager.activityLogs.map(entry => entry.args[0]), ['V2 sandbox stopped']);
+  const sentBefore = sandbox.hostMessages.length;
+  const blocked = await sandbox.update('second');
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error.message, /Reload the Activity/);
+  assert.equal(sandbox.hostMessages.length, sentBefore, 'a failed document must not start another sandbox');
+  assert.equal(sandbox.manager.v2Host.sessions.size, 0);
+});
+
+test('a V2 document that never sends again after idle expiry keeps no presence or sandbox', async () => {
+  const sandbox = await sandboxFixture();
+  await sandbox.update('first');
+  const first = sandbox.hostMessages.at(-1);
+  await sandbox.report(first.key, 1);
+  await sandbox.host({ type: 'expired', key: first.key });
+  // A request still in flight from the expired worker cannot restore it.
+  const sentBefore = sandbox.hostMessages.length;
+  await sandbox.report(first.key, 2);
+  assert.equal(sandbox.hostMessages.length, sentBefore);
+  assert.equal(sandbox.manager.lastSeen.size, 0);
+  assert.equal(sandbox.manager.v2Host.sessions.size, 0);
+  assert.equal(await sandbox.manager.pruneStale(Date.now() + 10 * 60_000), 0);
+  assert.equal(sandbox.clears().length, 1);
+});
+
+test('a setting-gated page title reaches the sandbox only while the user has its setting on', async () => {
+  const gatedMetadata = { ...metadata, minExtensionVersion: '2.2.0',
+    settings: [{ id: 'shareTitle', type: 'boolean', label: 'Show the page title', default: false }],
+    pageAccess: { url: true, title: { setting: 'shareTitle' } } };
+  for (const invalid of [
+    { ...gatedMetadata, settings: [] },
+    { ...gatedMetadata, settings: [{ id: 'shareTitle', type: 'string', label: 'Show the page title', default: 'yes' }] },
+    { ...gatedMetadata, pageAccess: { title: { setting: 'otherSetting' } } },
+  ]) assert.throws(() => validateActivityMetadata(invalid), /pageAccess\.title must name one of its own boolean settings/);
+  assert.equal(validateActivityMetadata({ ...metadata, minExtensionVersion: '2.2.0', pageAccess: { title: true } }).pageAccess.title, true);
+  // A package that reads the title must say which extension version it needs,
+  // because an earlier extension cannot read its catalog entry.
+  for (const minExtensionVersion of [undefined, '2.1.3', '2.0.5', '1.9.9', '2.2.0-beta.1']) {
+    for (const title of [true, { setting: 'shareTitle' }]) {
+      assert.throws(() => validateActivityMetadata({ ...gatedMetadata, minExtensionVersion, pageAccess: { title } }),
+        /pageAccess.title needs minExtensionVersion 2.2.0 or newer/, String(minExtensionVersion));
+    }
+  }
+  for (const minExtensionVersion of ['2.2.0', '2.2.1', '2.10.0', '3.0.0', '3.0.0-beta.1']) {
+    assert.doesNotThrow(() => validateActivityMetadata({ ...gatedMetadata, minExtensionVersion }), minExtensionVersion);
+  }
+  // Packages that do not read the title are unaffected, whatever minimum they declare.
+  for (const minExtensionVersion of [undefined, '2.0.5']) {
+    assert.doesNotThrow(() => validateActivityMetadata({ ...metadata, minExtensionVersion, pageAccess: { url: true, title: false } }));
+  }
+
+  const { manager, records } = fixture();
+  records[metadata.id] = { metadata: validateActivityMetadata(gatedMetadata), code: source, enabled: true, capability };
+  const received = [];
+  manager.v2Host = { stopTab() {}, async update({ snapshot }) { received.push(snapshot); return { accepted: true }; } };
+  const send = async () => {
+    const result = await manager.handleUserScriptMessage(message('sandbox.update', {
+      snapshot: { page: { origin: 'https://example.com', pathname: '/chat/1', title: 'Private chat title' }, reads: {}, media: [] },
+    }), sender);
+    assert.equal(result.ok, true);
+    return received.at(-1);
+  };
+  // Off by default: the title stops at the background boundary.
+  assert.deepEqual(await send(), { page: { origin: 'https://example.com', pathname: '/chat/1' }, reads: {}, media: [] });
+  await manager.setActivitySetting(metadata.id, 'shareTitle', true);
+  assert.equal((await send()).page.title, 'Private chat title');
+  await manager.setActivitySetting(metadata.id, 'shareTitle', false);
+  assert.equal(Object.hasOwn((await send()).page, 'title'), false);
+  assert.equal(JSON.stringify(received.at(-1)).includes('Private chat title'), false);
+
+  // A package that never declared the title cannot be handed one by its page world.
+  const undeclared = fixture();
+  undeclared.manager.v2Host = { stopTab() {}, async update({ snapshot }) { received.push(snapshot); return { accepted: true }; } };
+  await undeclared.manager.handleUserScriptMessage(message('sandbox.update', {
+    snapshot: { page: { title: 'Injected title' }, reads: {}, media: [] },
+  }), sender);
+  assert.deepEqual(received.at(-1), { page: {}, reads: {}, media: [] });
+});
+
 test('only opted-in, in-scope top-document navigation receives the metadata grace', async () => {
   for (const apiVersion of [1, 2]) {
     for (const [options, expected] of [

@@ -47,14 +47,14 @@ On first installation, a **Welcome to ChudPresence** tab opens automatically:
    the warning, select **Allow unverified third-party scripts to access your
    data**, then choose **Allow**.
    An Activity teaches ChudPresence how to detect playback on a website. The
-   Services list stays empty until this permission is granted.
+   Activities list stays empty until this permission is granted.
 2. Choose **Connect Discord** to share your activity. Signing in is optional only if
    you use the ChudPresence Link desktop app (download it from GitHub or search
    for **ChudPresence Link** in the Microsoft Store). You can finish setup
    without connecting and sign in later from the popup.
 3. The included YouTube Activity is added automatically. Open YouTube and play a
    video, then open ChudPresence from Firefox's Extensions menu (the puzzle
-   piece) to check the **Local presence preview**.
+   piece); the video appears at the top of the popup.
 
 If you dismiss the permission request, choose **Enable Activities** again to
 retry. Reopen the guide from **Settings → Open setup guide** in the
@@ -100,8 +100,14 @@ Activities still need to be installed through the Library.
 
 - Firefox clears foreground browsing presence when another app gains focus,
   even if the browser window remains visible.
-- Firefox has no Chromium offscreen browser-close backup. Tab and document
-  closure use the shared presence-clearing path, but a crash, forced shutdown,
-  or network outage can prevent immediate clearing.
-- Discord sign-in, live-site playback, signed upgrades, and browser-close
-  delivery still require manual verification on Firefox.
+- Firefox has no Chromium offscreen browser-close backup, and it drops an
+  extension's requests once it starts to quit. ChudPresence therefore clears
+  Discord as the sharing page is about to unload: closing the window, a tab, or
+  quitting Firefox removes the activity. Such a page waits about 80 ms before it
+  unloads so the request can leave, and a page that turns out to stay open (a
+  cancelled "Leave page?" prompt, for example) gets its activity back within a
+  few seconds.
+- A crash, a forced quit, an operating-system shutdown, or a network outage can
+  still leave the last activity visible until Discord expires it.
+- Discord sign-in, live-site playback, and signed upgrades still require manual
+  verification on Firefox.

@@ -4,6 +4,7 @@ export const DEFAULT_ACTIVITY_PREFERENCES = Object.freeze({
   showArtwork: true,
   showTimestamps: true,
   showButtons: true,
+  alternativeDisplay: false,
 });
 
 const BOOLEAN_PREFERENCES = new Set([
@@ -11,6 +12,7 @@ const BOOLEAN_PREFERENCES = new Set([
   'showArtwork',
   'showTimestamps',
   'showButtons',
+  'alternativeDisplay',
 ]);
 const STATUS_DISPLAY_VALUES = new Set(['app', 'artist', 'track']);
 const ACTIVITY_SETTING_ID = /^[a-z][A-Za-z0-9_-]{0,63}$/;
@@ -152,6 +154,104 @@ export function normalizeActivityPreferences(value = {}) {
   }
   if (STATUS_DISPLAY_VALUES.has(value.statusDisplay)) normalized.statusDisplay = value.statusDisplay;
   return normalized;
+}
+
+/**
+ * Presence option IDs an Activity's own settings may not reuse. ChudPresence shows these
+ * options for every Activity, so a package setting with the same name only repeats one.
+ */
+export const RESERVED_ACTIVITY_SETTING_IDS = Object.freeze(Object.keys(DEFAULT_ACTIVITY_PREFERENCES));
+
+/**
+ * Presence options an Activity may leave out with `settingsUi.hiddenOptions`. Alternative
+ * display is not one: it only appears for Activities that declare an alternative layout.
+ */
+export const HIDEABLE_PRESENCE_OPTIONS = Object.freeze(
+  RESERVED_ACTIVITY_SETTING_IDS.filter((id) => id !== 'alternativeDisplay'));
+
+// The shape a presence option ID takes, for one named by a later version.
+const PRESENCE_OPTION_ID = /^[a-z][A-Za-z0-9]{0,63}$/;
+const SETTINGS_UI_FIELDS = ['statusLabels', 'hiddenOptions', 'alternativeDisplay'];
+const STATUS_LABEL_FIELDS = ['app', 'artist', 'track'];
+
+/**
+ * `settingsUi.hiddenOptions`: presence options an Activity never uses, each named once. A
+ * lenient check also accepts IDs a later version added, which are kept and hide nothing here.
+ */
+export function isValidHiddenOptions(value, { lenient = false } = {}) {
+  return Array.isArray(value) && value.length <= 32 && new Set(value).size === value.length &&
+    value.every((id) => HIDEABLE_PRESENCE_OPTIONS.includes(id) ||
+      (lenient && typeof id === 'string' && PRESENCE_OPTION_ID.test(id)));
+}
+
+/**
+ * `settingsUi.alternativeDisplay`: an Activity that sends `alternativeDisplay` lines with its
+ * reports declares it here, so its settings offer the switch. The label and description
+ * say what this Activity's alternative layout shows. A lenient check ignores fields a later
+ * version added.
+ */
+export function isValidAlternativeDisplayUi(value, { lenient = false } = {}) {
+  if (!isSettingObject(value) ||
+      (!lenient && Object.keys(value).some((key) => !['label', 'description'].includes(key)))) return false;
+  const text = (entry, max) => entry === undefined ||
+    (typeof entry === 'string' && entry.trim().length > 0 && entry.length <= max);
+  return text(value.label, 80) && text(value.description, 120);
+}
+
+/**
+ * What is wrong with an Activity's `settingsUi`, or '' when nothing is. It only changes how the
+ * Activity's settings look, so a lenient check, which the running extension uses, ignores
+ * fields, labels, and hidden option IDs a later version added instead of refusing them. Known
+ * fields are checked either way.
+ */
+export function settingsUiProblem(ui, { lenient = false } = {}) {
+  if (!isSettingObject(ui) || (!lenient && Object.keys(ui).some((key) => !SETTINGS_UI_FIELDS.includes(key)))) {
+    return 'Activity settingsUi may contain only statusLabels, hiddenOptions, and alternativeDisplay.';
+  }
+  if (ui.hiddenOptions !== undefined && !isValidHiddenOptions(ui.hiddenOptions, { lenient })) {
+    return `Activity settingsUi.hiddenOptions may list each of ${HIDEABLE_PRESENCE_OPTIONS.join(', ')} once.`;
+  }
+  if (ui.alternativeDisplay !== undefined && !isValidAlternativeDisplayUi(ui.alternativeDisplay, { lenient })) {
+    return 'Activity settingsUi.alternativeDisplay may contain only a label up to 80 characters and a description up to 120.';
+  }
+  const labels = ui.statusLabels;
+  if (labels !== undefined && (!isSettingObject(labels) || Object.entries(labels).some(([key, value]) =>
+    STATUS_LABEL_FIELDS.includes(key)
+      ? typeof value !== 'string' || !value.trim() || value.length > 80
+      : !lenient))) {
+    return 'Activity settingsUi.statusLabels must contain only app, artist, and track labels up to 80 characters.';
+  }
+  return '';
+}
+
+/**
+ * Checked when a package is installed or updated. Packages already stored with such a
+ * setting keep loading, so they keep working until an update replaces them.
+ */
+export function rejectReservedActivitySettings(definitions = []) {
+  const reserved = (Array.isArray(definitions) ? definitions : [])
+    .find((setting) => RESERVED_ACTIVITY_SETTING_IDS.includes(setting?.id));
+  if (reserved) {
+    settingError(`Activity setting ${reserved.id} repeats a presence option ChudPresence already shows for every Activity. Remove it from the package.`);
+  }
+}
+
+/**
+ * An update can drop a package setting that repeated a built-in on/off option, such as an
+ * Activity's own showArtwork. Keep what it did: when its value (saved, or its default) was
+ * off, the built-in option is turned off. Returns the preferences to store.
+ */
+export function adoptDroppedPresenceSettings(preferences, previousDefinitions = [], previousValues = {}, nextDefinitions = []) {
+  const next = normalizeActivityPreferences(preferences);
+  const before = Array.isArray(previousDefinitions) ? previousDefinitions : [];
+  const after = Array.isArray(nextDefinitions) ? nextDefinitions : [];
+  const values = normalizeActivitySettings(before, previousValues);
+  for (const id of BOOLEAN_PREFERENCES) {
+    const dropped = before.some((setting) => setting?.id === id && setting.type === 'boolean') &&
+      !after.some((setting) => setting?.id === id);
+    if (dropped && values[id] === false) next[id] = false;
+  }
+  return next;
 }
 
 export function mergeActivityPreferences(current, patch) {

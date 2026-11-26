@@ -174,12 +174,12 @@ try {
   await page.locator('#search').focus();
   await page.keyboard.press('Tab');
   assert.equal(await page.locator('#category-filter').evaluate(node => node === document.activeElement), true);
-  await page.waitForFunction(() => getComputedStyle(document.getElementById('category-filter')).borderTopColor === 'rgb(175, 164, 255)');
+  await page.waitForFunction(() => getComputedStyle(document.getElementById('category-filter')).borderTopColor === 'rgb(255, 255, 255)');
   const categoryFocus = await page.locator('#category-filter').evaluate(node => ({
     outline: getComputedStyle(node).outlineStyle, border: getComputedStyle(node).borderTopColor,
   }));
   assert.equal(categoryFocus.outline, 'none');
-  assert.equal(categoryFocus.border, 'rgb(175, 164, 255)');
+  assert.equal(categoryFocus.border, 'rgb(255, 255, 255)');
   await page.screenshot({ path: path.join(artifacts, 'activity-category-focus.png'), animations: 'disabled' });
   await page.locator('#category-filter').selectOption('streaming');
   await page.locator('#search').fill('Studio');

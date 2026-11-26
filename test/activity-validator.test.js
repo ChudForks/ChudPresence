@@ -15,6 +15,11 @@ test('V1/V2 focus policy is optional, explicit and strictly validated', () => {
 });
 import {
   ACTIVITY_API_VERSION,
+  ACTIVITY_BANNER_FILES,
+  MAX_ACTIVITY_BANNER_BYTES,
+  activityBannerType,
+  isActivityBannerImage,
+  validateActivityBanner,
   normalizeActivityReport,
   validateActivityMetadata,
   validateActivitySource,
@@ -51,6 +56,46 @@ test('rejects unsupported metadata, broad hosts, and insecure website patterns',
   assert.throws(() => validateActivityMetadata(metadata({ frames: 'parent-and-child' })), /frames must be top or all/);
   assert.throws(() => validateActivityMetadata(metadata({ network: ['http://api.example.com/*'] })), /network must contain/);
   assert.throws(() => validateActivityMetadata(metadata({ network: ['https://discord.com/api/*'] })), /cannot declare Discord/);
+});
+
+test('a banner is a package image of a known format and never a metadata field', () => {
+  const images = {
+    'banner.png': ['image/png', [137, 80, 78, 71, 13, 10, 26, 10]],
+    'banner.jpg': ['image/jpeg', [255, 216, 255, 224, 0, 16]],
+    'banner.webp': ['image/webp', [82, 73, 70, 70, 8, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32]],
+  };
+  assert.deepEqual(Object.keys(images), [...ACTIVITY_BANNER_FILES]);
+  const dataUrl = (type, bytes) => `data:${type};base64,${Buffer.from(bytes).toString('base64')}`;
+  for (const [file, [type, bytes]] of Object.entries(images)) {
+    // Extensions released before banners reject the field too, so no extension accepts it.
+    for (const apiVersion of [1, 2]) {
+      assert.throws(() => validateActivityMetadata(metadata({ apiVersion, banner: file })), /unsupported field banner/);
+    }
+    assert.equal(activityBannerType(file), type);
+    assert.deepEqual(validateActivityBanner(dataUrl(type, bytes)), { type, data: Buffer.from(bytes).toString('base64') });
+    assert.equal(isActivityBannerImage(file, Uint8Array.from(bytes)), true);
+    for (const [other, [otherType, otherBytes]] of Object.entries(images)) {
+      if (other === file) continue;
+      // The bytes must be the format the data URL names.
+      assert.throws(() => validateActivityBanner(dataUrl(type, otherBytes)), /not a valid/);
+      assert.throws(() => validateActivityBanner(dataUrl(otherType, bytes)), /not a valid/);
+      assert.equal(isActivityBannerImage(file, Uint8Array.from(otherBytes)), false);
+    }
+  }
+  for (const file of ['banner.gif', 'banner.svg', 'banner.jpeg', 'Banner.png', 'art/banner.png', '../banner.png',
+    'https://example.com/banner.png', '', null, true, ['banner.png']]) {
+    assert.equal(activityBannerType(file), '', String(file));
+    assert.equal(isActivityBannerImage(file, Uint8Array.from(images['banner.png'][1])), false, String(file));
+  }
+  assert.equal(validateActivityBanner(undefined), null);
+  assert.equal(validateActivityBanner(''), null);
+  assert.throws(() => validateActivityBanner('data:image/svg+xml;base64,PHN2Zz4='), /data URL/);
+  assert.throws(() => validateActivityBanner('data:image/gif;base64,R0lGODlh'), /data URL/);
+  assert.throws(() => validateActivityBanner('https://example.com/banner.png'), /data URL/);
+  assert.throws(() => validateActivityBanner(dataUrl('image/png', [])), /data URL/);
+  const oversized = [...images['banner.png'][1], ...new Array(MAX_ACTIVITY_BANNER_BYTES).fill(0)];
+  assert.throws(() => validateActivityBanner(dataUrl('image/png', oversized)), /no larger than 256 KB/);
+  assert.equal(isActivityBannerImage('banner.png', Uint8Array.from(oversized)), false);
 });
 
 test('rejects leading zeroes in every numeric prerelease version identifier', () => {
@@ -117,6 +162,33 @@ test('accepts optional status labels and rejects unsupported or empty UI metadat
   }
 });
 
+test('Activities can hide presence options they never use, each named once', () => {
+  for (const apiVersion of [1, 2]) {
+    const settingsUi = { hiddenOptions: ['showPaused', 'showButtons'], statusLabels: { app: 'Search' } };
+    assert.deepEqual(validateActivityMetadata(metadata({ apiVersion, settingsUi })).settingsUi, settingsUi);
+    assert.deepEqual(validateActivityMetadata(metadata({ apiVersion, settingsUi: { hiddenOptions: [] } })).settingsUi, { hiddenOptions: [] });
+    for (const hiddenOptions of [['showPaused', 'showPaused'], ['showAlbum'], ['alternativeDisplay'], 'showPaused', [null], null]) {
+      assert.throws(() => validateActivityMetadata(metadata({ apiVersion, settingsUi: { hiddenOptions } })),
+        /settingsUi\.hiddenOptions may list each of showPaused, statusDisplay, showArtwork, showTimestamps, showButtons once/);
+    }
+  }
+});
+
+test('Activities declare an alternative layout with an optional label and description', () => {
+  for (const apiVersion of [1, 2]) {
+    for (const alternativeDisplay of [{}, { description: 'Watching the series, then the episode and season' },
+      { label: 'Series as activity name', description: 'x'.repeat(120) }]) {
+      assert.deepEqual(validateActivityMetadata(metadata({ apiVersion, settingsUi: { alternativeDisplay } })).settingsUi,
+        { alternativeDisplay });
+    }
+    for (const alternativeDisplay of [true, null, [], { label: '' }, { label: ' ' }, { label: 'x'.repeat(81) },
+      { description: 'x'.repeat(121) }, { description: 1 }, { default: true }]) {
+      assert.throws(() => validateActivityMetadata(metadata({ apiVersion, settingsUi: { alternativeDisplay } })),
+        /settingsUi\.alternativeDisplay/);
+    }
+  }
+});
+
 test('navigation grace is a bounded opt-in metadata option for V1 and V2', () => {
   for (const apiVersion of [1, 2]) {
     for (const navigationGraceMs of [0, 1500, 4000, 5000]) {
@@ -125,6 +197,19 @@ test('navigation grace is a bounded opt-in metadata option for V1 and V2', () =>
     }
     for (const navigationGraceMs of [-1, 5001, 1.5, '4000', null]) {
       assert.throws(() => validateActivityMetadata(metadata({ apiVersion, presence: { navigationGraceMs } })), /navigationGraceMs/);
+    }
+  }
+});
+
+test('an Activity can declare a public logo of at most 256 characters for V1 and V2', () => {
+  const logo = 'https://assets.nflxext.com/en_us/layout/ecweb/netflix-app-icon_152.jpg';
+  for (const apiVersion of [1, 2]) {
+    assert.equal(validateActivityMetadata(metadata({ apiVersion, presence: { kind: 'video', logo } })).presence.logo, logo);
+    assert.equal(validateActivityMetadata(metadata({ apiVersion, presence: { logo: `https://example.com/${'a'.repeat(236)}` } }))
+      .presence.logo.length, 256);
+    for (const invalid of ['http://example.com/logo.png', 'https://user:pass@example.com/logo.png', 'not a url', '',
+      `https://example.com/${'a'.repeat(237)}`, 42, null]) {
+      assert.throws(() => validateActivityMetadata(metadata({ apiVersion, presence: { logo: invalid } })), /presence\.logo/, String(invalid));
     }
   }
 });
@@ -221,6 +306,58 @@ test('both APIs validate opt-in status overrides and second-line suppression', (
     }
     for (const hideState of ['', 'false', null, 0, 1, {}]) {
       assert.throws(() => normalizeActivityReport({ ...report, display: { hideState } }, apiVersion), /hideState/);
+    }
+  }
+});
+
+test('both APIs validate the lines of an alternative layout without filling them from display', () => {
+  for (const apiVersion of [1, 2]) {
+    const report = {
+      kind: 'episode', media: { title: 'The 5 Spirit Guardians', series: 'Black Clover' },
+      display: { details: 'Black Clover', state: 'Season 1 Part 4, Episode 1', detailsUrl: 'https://example.com/series' },
+    };
+    const alternativeDisplay = {
+      name: ' Black Clover ', details: 'The 5 Spirit Guardians', state: 'Season 1 Part 4, Episode 1',
+      stateUrl: 'https://example.com/series', statusFields: { artist: 'name', track: 'details' }, largeText: '',
+    };
+    const normalized = normalizeActivityReport({ ...report, alternativeDisplay }, apiVersion);
+    assert.deepEqual(normalized.alternativeDisplay, {
+      name: 'Black Clover', details: 'The 5 Spirit Guardians', state: 'Season 1 Part 4, Episode 1',
+      stateUrl: 'https://example.com/series', statusDisplay: 'details',
+      statusFields: { artist: 'name', track: 'details' }, largeText: '',
+    });
+    assert.equal(normalized.display.details, 'Black Clover');
+    assert.equal(Object.hasOwn(normalized.alternativeDisplay, 'detailsUrl'), false);
+    assert.equal(Object.hasOwn(normalizeActivityReport(report, apiVersion), 'alternativeDisplay'), false);
+    for (const [invalid, message] of [
+      [null, /alternativeDisplay must be a JSON object/], ['Black Clover', /alternativeDisplay must be a JSON object/],
+      [{ name: '' }, /alternativeDisplay\.name/], [{ name: ' ' }, /alternativeDisplay\.name/],
+      [{ details: 'x'.repeat(257) }, /alternativeDisplay\.details/],
+      [{ detailsUrl: 'http://example.com' }, /alternativeDisplay\.detailsUrl/],
+      [{ statusDisplay: 'name' }, /alternativeDisplay contains unsupported field statusDisplay/],
+      [{ statusFields: { series: 'name' } }, /alternativeDisplay\.statusFields/],
+      [{ hideState: 'yes' }, /alternativeDisplay\.hideState/],
+      [{ largeText: 1 }, /alternativeDisplay\.largeText/],
+      [{ large: 'https://example.com/a.png' }, /unsupported field large/],
+    ]) {
+      assert.throws(() => normalizeActivityReport({ ...report, alternativeDisplay: invalid }, apiVersion), message);
+    }
+  }
+});
+
+test('both APIs validate per-choice status lines', () => {
+  for (const apiVersion of [1, 2]) {
+    const report = { kind: 'movie', media: { title: 'Scarface' }, display: { details: 'Scarface', state: '1983' } };
+    const statusFields = { app: 'name', artist: 'details', track: 'details' };
+    const normalized = normalizeActivityReport({ ...report, display: { ...report.display, statusFields } }, apiVersion);
+    assert.deepEqual(normalized.display.statusFields, statusFields);
+    assert.deepEqual(normalizeActivityReport({ ...report, display: { statusFields: { artist: 'state' } } }, apiVersion)
+      .display.statusFields, { artist: 'state' });
+    assert.equal(Object.hasOwn(normalizeActivityReport(report, apiVersion).display, 'statusFields'), false);
+    assert.equal(Object.hasOwn(normalizeActivityReport({ ...report, display: { statusFields: {} } }, apiVersion).display, 'statusFields'), false);
+    for (const invalid of [null, [], 'details', { series: 'details' }, { video: 'details' }, { artist: 'title' },
+      { artist: '' }, { artist: null }, { track: 1 }]) {
+      assert.throws(() => normalizeActivityReport({ ...report, display: { statusFields: invalid } }, apiVersion), /statusFields/);
     }
   }
 });

@@ -69,8 +69,10 @@ test('uses the Firefox identity callback without constructing a Chromium callbac
 test('Firefox authorization preserves PKCE and uses the same exact callback in its token exchange', async () => {
   const harness = authHarness();
   const result = await harness.authorize();
-  assert.equal(result.authenticated, true);
-  assert.equal(result.user.username, 'Firefox tester');
+  // Authorization saves the account; the presence publisher then activates it.
+  assert.equal(result.accountId, 'user-1');
+  assert.equal(result.authenticated, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.accounts)), [{ id: 'user-1', username: 'Firefox tester', active: false }]);
   const tokenRequest = harness.requests.find(request => request.url.endsWith('/oauth2/token'));
   assert.ok(tokenRequest);
   const body = new URLSearchParams(tokenRequest.body);
@@ -81,7 +83,8 @@ test('Firefox authorization preserves PKCE and uses the same exact callback in i
     new TextEncoder().encode(body.get('code_verifier')))).toString('base64url');
   assert.equal(challenge, harness.authorization().searchParams.get('code_challenge'));
   assert.equal(harness.local.discordAuthClientId, DISCORD_CLIENT_ID);
-  assert.equal(harness.local.discordAuth.refreshToken, 'private-refresh');
+  assert.equal(harness.local.discordAccounts.accounts[0].refreshToken, 'private-refresh');
+  assert.equal(harness.local.discordAccounts.activeId, '');
   assert.equal(harness.session.discordPendingOAuth, undefined);
 });
 
@@ -93,7 +96,7 @@ for (const [label, options, error] of [
     const harness = authHarness(options);
     await assert.rejects(harness.authorize(), error);
     assert.equal(harness.requests.length, 0);
-    assert.equal(harness.local.discordAuth, undefined);
+    assert.equal(harness.local.discordAccounts, undefined);
     assert.equal(harness.session.discordPendingOAuth, undefined);
   });
 }

@@ -1,28 +1,38 @@
 import { hasUserScriptsPermission } from './activity-permissions.js';
 import { compareActivityVersions } from './activity-repository.js';
+import { activityBannerType } from './activity-validator.js';
 
 export const DEFAULT_YOUTUBE_DECISION_KEY = 'defaultYouTubeActivityDecision';
+const BUNDLED_BANNER = 'banner.webp';
+
+function base64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
 
 export async function loadBundledYouTubePackage(runtime = chrome.runtime, fetchImpl = fetch) {
   const base = 'default-activities/youtube/';
-  const [metadataResponse, sourceResponse, iconResponse] = await Promise.all([
+  const [metadataResponse, sourceResponse, iconResponse, bannerResponse] = await Promise.all([
     fetchImpl(runtime.getURL(`${base}metadata.json`)),
     fetchImpl(runtime.getURL(`${base}activity.js`)),
     fetchImpl(runtime.getURL(`${base}icon.png`)),
+    fetchImpl(runtime.getURL(`${base}${BUNDLED_BANNER}`)),
   ]);
-  if (!metadataResponse.ok || !sourceResponse.ok || !iconResponse.ok) {
+  if (!metadataResponse.ok || !sourceResponse.ok || !iconResponse.ok || !bannerResponse.ok) {
     throw new Error('The bundled YouTube Activity files are unavailable.');
   }
-  const [metadataText, source, iconBuffer] = await Promise.all([
-    metadataResponse.text(), sourceResponse.text(), iconResponse.arrayBuffer(),
+  const [metadataText, source, iconBuffer, bannerBuffer] = await Promise.all([
+    metadataResponse.text(), sourceResponse.text(), iconResponse.arrayBuffer(), bannerResponse.arrayBuffer(),
   ]);
-  const iconBytes = new Uint8Array(iconBuffer);
-  let iconBinary = '';
-  for (const byte of iconBytes) iconBinary += String.fromCharCode(byte);
   return {
     metadata: JSON.parse(metadataText),
     source,
-    icon: `data:image/png;base64,${btoa(iconBinary)}`,
+    icon: `data:image/png;base64,${base64(iconBuffer)}`,
+    banner: `data:${activityBannerType(BUNDLED_BANNER)};base64,${base64(bannerBuffer)}`,
     sourceType: 'bundled',
   };
 }

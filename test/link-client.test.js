@@ -23,7 +23,8 @@ function harness({ enabled = true, stored = {}, onFetch, applyFailure = false, p
     showArtwork: false, showTimestamps: true, showButtons: true } });
   const discovery = () => ({ revision: 1, services: [{ id: 'youtube', name: 'YouTube', shared: server.shared,
     syncEnabled: server.enabled, syncVersion: server.syncVersion, displayChoices: server.choices,
-    ...(modern ? { syncRequested: server.enabled, supportedFields: server.supported, syncFields: server.fields } : {}),
+    ...(modern ? { syncRequested: server.enabled, supportedFields: server.supported, syncFields: server.fields,
+      ...(server.selected ? { selectedFields: server.selected } : {}) } : {}),
     participants: [{ deviceId: 'browser', kind: 'browser', name: 'Test browser', display: 'app' },
       { deviceId: 'phone', kind: 'mobile', name: 'My phone', display: 'creator', ...(modern ? server.values : {}) }] }] });
   const snapshot = () => ({ revision: server.version, services: server.enabled && server.shared && !server.paused
@@ -474,6 +475,30 @@ test('selection changes and lost capability never send stale queued settings', a
     assert.equal(h.activities[0].preferences.showArtwork, false);
     assert.equal(h.activities[0].preferences.showPaused, true);
   }
+});
+
+test('a setting one device loses stays local while the rest keep syncing, then rejoins', async () => {
+  const h = harness({ modern: true });
+  h.server.selected = [...LINK_SETTING_FIELDS];
+  await h.client.pair(pairing); await h.client.sync();
+  await h.editSettings({ showArtwork: false, showPaused: true });
+  // Newer Link drops only the unsupported field from syncFields and remembers the selection.
+  h.server.supported = LINK_SETTING_FIELDS.filter(field => field !== 'artwork');
+  h.server.fields = [...h.server.supported];
+  await h.client.sync();
+  const patch = h.calls.find(call => call.method === 'PATCH');
+  assert.equal(patch.body.changes.youtube.showWhilePaused, true);
+  assert.equal(Object.hasOwn(patch.body.changes.youtube, 'artwork'), false);
+  assert.equal(h.activities[0].preferences.showArtwork, false, 'the local-only setting keeps this browser value');
+  const [service] = h.client.status().services;
+  assert.equal(service.syncActive, true);
+  assert.deepEqual(service.selectedFields, [...LINK_SETTING_FIELDS]);
+  assert.equal(service.syncFields.includes('artwork'), false);
+  assert.match(h.client.status().conflict, /stays on this browser/);
+  h.server.supported = [...LINK_SETTING_FIELDS];
+  h.server.fields = [...LINK_SETTING_FIELDS];
+  await h.client.sync();
+  assert.equal(h.activities[0].preferences.showArtwork, true, 'a returning setting adopts the shared value');
 });
 
 test('failed boolean application cannot acknowledge a dirty edit or advance its persisted baseline', async () => {

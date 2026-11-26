@@ -2,16 +2,28 @@ import { DISCORD_CLIENT_ID, discordRedirectUrl } from '../config.js';
 
 const API_BASE = 'https://discord.com/api/v10';
 const AUTHORIZE_URL = 'https://discord.com/oauth2/authorize';
-const AUTH_STORAGE_KEY = 'discordAuth';
+// Saved accounts: { activeId, accounts: [{ id, accessToken, refreshToken, expiresAt, scope, user, addedAt }] }.
+const ACCOUNTS_STORAGE_KEY = 'discordAccounts';
+// The single-account record from earlier versions. It is migrated on first read.
+const LEGACY_AUTH_STORAGE_KEY = 'discordAuth';
 const AUTH_CLIENT_ID_STORAGE_KEY = 'discordAuthClientId';
 const PENDING_STORAGE_KEY = 'discordPendingOAuth';
 const SCOPES = ['openid', 'sdk.social_layer_presence'];
 const REQUEST_TIMEOUT_MS = 15_000;
+const CDN_ORIGIN = 'https://cdn.discordapp.com';
+const PROFILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// After any attempt, including a failed one, wait before reading the profile again.
+const PROFILE_RETRY_MS = 15 * 60 * 1000;
+export const MAX_DISCORD_ACCOUNTS = 10;
 
-let auth = null;
-let initialized = false;
-let refreshPromise = null;
-let authorizationVersion = 0;
+let accounts = [];
+let activeAccountId = '';
+let initialization = null;
+const refreshPromises = new Map();
+const profileRefreshes = new Map();
+const profileAttempts = new Map();
+// Removing an account invalidates its token refreshes that are still in flight.
+const accountVersions = new Map();
 
 export class DiscordRateLimitError extends Error {
   constructor(retryAfterMs) {
@@ -21,6 +33,16 @@ export class DiscordRateLimitError extends Error {
     this.status = 429;
     this.retryAfterMs = delay;
   }
+}
+
+/**
+ * Whether Discord refused the request itself: a 4xx other than authorization,
+ * permission, timeout, or rate limit. Sending the same request again would fail
+ * the same way, while a different one (a changed presence) may succeed.
+ */
+export function isRequestRejected(error) {
+  const status = error?.status;
+  return Number.isInteger(status) && status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status);
 }
 
 export function rateLimitErrorFromResponse(response, result = {}) {
@@ -48,19 +70,103 @@ async function sha256Base64Url(value) {
   return base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', encoded)));
 }
 
-async function persistAuth() {
-  if (auth) {
-    await chrome.storage.local.set({
-      [AUTH_STORAGE_KEY]: auth,
-      [AUTH_CLIENT_ID_STORAGE_KEY]: DISCORD_CLIENT_ID,
-    });
-  } else {
-    await chrome.storage.local.remove([AUTH_STORAGE_KEY, AUTH_CLIENT_ID_STORAGE_KEY]);
+// Only for accounts whose Discord user ID is unknown. It is a local key, not a secret.
+function localAccountId() {
+  return `local-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function findAccount(accountId) {
+  return accountId ? accounts.find(account => account.id === accountId) || null : null;
+}
+
+function accountVersion(accountId) {
+  return accountVersions.get(accountId) || 0;
+}
+
+function accountName(account) {
+  return account?.user?.username || 'Discord account';
+}
+
+// A custom avatar on Discord's CDN, rebuilt from the user ID and avatar hash so
+// no other address is ever stored or loaded. Default avatars fall back to initials.
+function avatarUrl(userId, hash) {
+  if (!/^\d{1,25}$/.test(String(userId || '')) || !/^(?:a_)?[0-9a-f]{8,64}$/i.test(String(hash || ''))) return '';
+  return `${CDN_ORIGIN}/avatars/${userId}/${hash}.png?size=64`;
+}
+
+function avatarFromUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    const match = url.origin === CDN_ORIGIN &&
+      url.pathname.match(/^\/avatars\/(\d{1,25})\/((?:a_)?[0-9a-f]{8,64})\.(?:png|jpe?g|webp|gif)$/i);
+    return match ? avatarUrl(match[1], match[2]) : '';
+  } catch {
+    return '';
   }
 }
 
-async function tokenRequest(parameters) {
-  const version = authorizationVersion;
+function normalizeUser(user) {
+  if (!user || typeof user !== 'object') return null;
+  return {
+    id: String(user.id || ''),
+    username: String(user.username || '') || 'Discord user',
+    avatarUrl: avatarFromUrl(user.avatarUrl),
+  };
+}
+
+function normalizeAccount(value) {
+  if (!value || typeof value !== 'object' || typeof value.accessToken !== 'string' || !value.accessToken) return null;
+  const user = normalizeUser(value.user);
+  return {
+    id: String(value.id || user?.id || '') || localAccountId(),
+    accessToken: value.accessToken,
+    refreshToken: typeof value.refreshToken === 'string' ? value.refreshToken : '',
+    expiresAt: Number(value.expiresAt) || 0,
+    scope: typeof value.scope === 'string' ? value.scope : SCOPES.join(' '),
+    user,
+    addedAt: Number(value.addedAt) || Date.now(),
+    profileCheckedAt: Number(value.profileCheckedAt) || 0,
+  };
+}
+
+async function persistAccounts() {
+  if (accounts.length) {
+    await chrome.storage.local.set({
+      [ACCOUNTS_STORAGE_KEY]: { activeId: activeAccountId, accounts },
+      [AUTH_CLIENT_ID_STORAGE_KEY]: DISCORD_CLIENT_ID,
+    });
+  } else {
+    await chrome.storage.local.remove([ACCOUNTS_STORAGE_KEY, LEGACY_AUTH_STORAGE_KEY, AUTH_CLIENT_ID_STORAGE_KEY]);
+  }
+}
+
+async function loadAccounts() {
+  const stored = await chrome.storage.local.get([ACCOUNTS_STORAGE_KEY, LEGACY_AUTH_STORAGE_KEY, AUTH_CLIENT_ID_STORAGE_KEY]);
+  // Credentials issued to another Discord application cannot be used by this build.
+  const sameClient = stored[AUTH_CLIENT_ID_STORAGE_KEY] === DISCORD_CLIENT_ID;
+  const saved = sameClient ? stored[ACCOUNTS_STORAGE_KEY] : null;
+  const legacy = sameClient ? normalizeAccount(stored[LEGACY_AUTH_STORAGE_KEY]) : null;
+  const loaded = [];
+  for (const value of Array.isArray(saved?.accounts) ? saved.accounts : []) {
+    const account = normalizeAccount(value);
+    if (account && !loaded.some(existing => existing.id === account.id)) loaded.push(account);
+  }
+  let activeId = loaded.some(account => account.id === saved?.activeId) ? saved.activeId : '';
+  if (legacy && !loaded.some(account => account.id === legacy.id)) {
+    loaded.push(legacy);
+    if (!activeId) activeId = legacy.id;
+  }
+  accounts = loaded.slice(0, MAX_DISCORD_ACCOUNTS);
+  activeAccountId = findAccount(activeId) ? activeId : '';
+  const hadCredentials = Boolean(stored[ACCOUNTS_STORAGE_KEY] || stored[LEGACY_AUTH_STORAGE_KEY]);
+  if (stored[LEGACY_AUTH_STORAGE_KEY] || (hadCredentials && !accounts.length)) {
+    await persistAccounts();
+    if (accounts.length) await chrome.storage.local.remove(LEGACY_AUTH_STORAGE_KEY);
+  }
+}
+
+async function tokenRequest(parameters, accountId = '') {
+  const version = accountVersion(accountId);
   const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const body = new URLSearchParams({ client_id: DISCORD_CLIENT_ID, ...parameters });
   const response = await fetch(`${API_BASE}/oauth2/token`, {
@@ -71,7 +177,9 @@ async function tokenRequest(parameters) {
   });
   const result = await response.json().catch(() => ({}));
   signal.throwIfAborted();
-  if (version !== authorizationVersion) throw new Error('Discord authorization was disconnected. Connect again.');
+  if (accountId && (version !== accountVersion(accountId) || !findAccount(accountId))) {
+    throw new Error('Discord authorization was disconnected. Connect again.');
+  }
   if (!response.ok) {
     if (response.status === 429) throw rateLimitErrorFromResponse(response, result);
     throw new Error(result.error_description || result.message || `Discord OAuth failed (${response.status}).`);
@@ -81,38 +189,45 @@ async function tokenRequest(parameters) {
   const lifetimeSeconds = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600;
   // Refresh early without extending a short-lived token past its expiration.
   const refreshMarginSeconds = Math.min(60, lifetimeSeconds / 10);
-  auth = {
+  const account = findAccount(accountId);
+  const credentials = {
     accessToken: result.access_token,
-    refreshToken: result.refresh_token || auth?.refreshToken || '',
+    refreshToken: result.refresh_token || account?.refreshToken || '',
     expiresAt: Date.now() + (lifetimeSeconds - refreshMarginSeconds) * 1000,
     scope: result.scope || SCOPES.join(' '),
-    user: auth?.user || null,
   };
-  await persistAuth();
-  return auth.accessToken;
+  if (!account) return credentials;
+  Object.assign(account, credentials);
+  await persistAccounts();
+  return account.accessToken;
 }
 
-async function refreshAccessToken() {
-  if (!auth?.refreshToken) throw new Error('Discord authorization expired. Connect again.');
-  if (!refreshPromise) {
-    refreshPromise = tokenRequest({
+function refreshAccessToken(accountId) {
+  const account = findAccount(accountId);
+  if (!account?.refreshToken) {
+    return Promise.reject(new Error(`The Discord sign-in for ${accountName(account)} expired. Add the account again.`));
+  }
+  let pending = refreshPromises.get(accountId);
+  if (!pending) {
+    pending = tokenRequest({
       grant_type: 'refresh_token',
-      refresh_token: auth.refreshToken,
-    }).finally(() => {
-      refreshPromise = null;
+      refresh_token: account.refreshToken,
+    }, accountId).finally(() => {
+      if (refreshPromises.get(accountId) === pending) refreshPromises.delete(accountId);
+    });
+    refreshPromises.set(accountId, pending);
+  }
+  return pending;
+}
+
+export function initializeAuth() {
+  if (!initialization) {
+    initialization = loadAccounts().catch((error) => {
+      initialization = null;
+      throw error;
     });
   }
-  return refreshPromise;
-}
-
-export async function initializeAuth() {
-  if (initialized) return;
-  const stored = await chrome.storage.local.get([AUTH_STORAGE_KEY, AUTH_CLIENT_ID_STORAGE_KEY]);
-  auth = stored[AUTH_CLIENT_ID_STORAGE_KEY] === DISCORD_CLIENT_ID
-    ? stored[AUTH_STORAGE_KEY] || null
-    : null;
-  if (!auth && stored[AUTH_STORAGE_KEY]) await persistAuth();
-  initialized = true;
+  return initialization;
 }
 
 export function getRedirectUrl() {
@@ -123,23 +238,51 @@ export function getClientId() {
   return DISCORD_CLIENT_ID;
 }
 
+/** Account state for extension pages. It never includes tokens. */
 export function getAuthState() {
+  const active = findAccount(activeAccountId);
   return {
     configured: true,
-    authenticated: Boolean(auth?.accessToken),
-    user: auth?.user || null,
+    authenticated: Boolean(active?.accessToken),
+    user: active?.user || null,
+    activeAccountId: active?.id || '',
+    accounts: accounts.map(account => ({
+      id: account.id,
+      username: accountName(account),
+      active: account.id === activeAccountId,
+      ...(account.user?.avatarUrl ? { avatarUrl: account.user.avatarUrl } : {}),
+    })),
   };
 }
 
-export async function getAccessToken(forceRefresh = false) {
-  await initializeAuth();
-  if (!auth?.accessToken) throw new Error('Connect Discord first.');
-  if (!forceRefresh && Date.now() < auth.expiresAt) return auth.accessToken;
-  return refreshAccessToken();
+export function getActiveAccountId() {
+  return activeAccountId;
 }
 
-export async function discordRequest(path, options = {}, retry = true) {
-  const accessToken = await getAccessToken();
+export function hasAccount(accountId) {
+  return Boolean(findAccount(accountId));
+}
+
+export async function getAccessToken(forceRefresh = false, accountId = undefined) {
+  await initializeAuth();
+  const id = accountId ?? activeAccountId;
+  const account = findAccount(id);
+  if (!account?.accessToken) throw new Error('Connect Discord first.');
+  if (!forceRefresh && Date.now() < account.expiresAt) return account.accessToken;
+  return refreshAccessToken(id);
+}
+
+/** Confirm a saved account can sign in, refreshing its token when it has expired. */
+export async function ensureAccountReady(accountId) {
+  await getAccessToken(false, accountId);
+}
+
+// Requests stay with the account that was active when they started, including a
+// retry after a token refresh, even if the user switches accounts meanwhile.
+export async function discordRequest(path, options = {}, retry = true, accountId = undefined) {
+  await initializeAuth();
+  const id = accountId ?? activeAccountId;
+  const accessToken = await getAccessToken(false, id);
   const signal = options.signal || AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -151,9 +294,9 @@ export async function discordRequest(path, options = {}, retry = true) {
     },
   });
 
-  if (response.status === 401 && retry && auth?.refreshToken) {
-    await getAccessToken(true);
-    return discordRequest(path, options, false);
+  if (response.status === 401 && retry && findAccount(id)?.refreshToken) {
+    await getAccessToken(true, id);
+    return discordRequest(path, options, false, id);
   }
   if (response.status === 204) return null;
 
@@ -168,6 +311,74 @@ export async function discordRequest(path, options = {}, retry = true) {
   return result;
 }
 
+// Profile reads use the given token directly: a missing permission must not
+// look like an expired token and trigger a refresh.
+async function getWithToken(path, accessToken) {
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const response = await fetch(`${API_BASE}${path}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal,
+  });
+  const result = await response.json();
+  signal.throwIfAborted();
+  return response.ok && result && typeof result === 'object' ? result : null;
+}
+
+async function fetchProfile(accessToken) {
+  const info = await getWithToken('/oauth2/userinfo', accessToken).catch(() => null);
+  if (!info) return null;
+  const id = String(info.sub || '');
+  // Discord documents the avatar as the user object's ID and avatar hash, read
+  // with the profile permission. When this authorization cannot read the user
+  // object, the sign-in profile's picture is the fallback, then the initial.
+  const user = id ? await getWithToken('/users/@me', accessToken).catch(() => null) : null;
+  const documented = Boolean(user) && String(user.id || '') === id;
+  return {
+    id,
+    username: info.preferred_username || info.nickname || info.name || (documented && user.username) || info.sub || 'Discord user',
+    avatarUrl: documented ? avatarUrl(id, user.avatar) : avatarFromUrl(info.picture),
+  };
+}
+
+async function revokeToken(token, tokenType) {
+  if (!token) return;
+  const body = new URLSearchParams({
+    client_id: DISCORD_CLIENT_ID,
+    token,
+    token_type_hint: tokenType,
+  });
+  await fetch(`${API_BASE}/oauth2/token/revoke`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  }).catch(() => {});
+}
+
+async function saveAuthorizedAccount(credentials, user) {
+  // Signing in to a saved account again replaces its credentials in place.
+  const existing = user?.id ? findAccount(user.id) : null;
+  const profileCheckedAt = user ? Date.now() : 0;
+  if (existing) {
+    Object.assign(existing, credentials, { user, profileCheckedAt });
+    await persistAccounts();
+    return existing.id;
+  }
+  if (accounts.length >= MAX_DISCORD_ACCOUNTS) {
+    await revokeToken(credentials.refreshToken || credentials.accessToken,
+      credentials.refreshToken ? 'refresh_token' : 'access_token');
+    throw new Error(`ChudPresence can keep up to ${MAX_DISCORD_ACCOUNTS} Discord accounts. Remove one before adding another.`);
+  }
+  const account = { id: user?.id || localAccountId(), ...credentials, user, addedAt: Date.now(), profileCheckedAt };
+  accounts.push(account);
+  await persistAccounts();
+  return account.id;
+}
+
+/**
+ * Sign in to a Discord account and save it. The active account does not change:
+ * the presence publisher switches only after clearing the current account's session.
+ */
 export async function authorize() {
   await initializeAuth();
   const verifier = randomBase64Url(64);
@@ -195,44 +406,77 @@ export async function authorize() {
       throw new Error(callback.searchParams.get('error_description') || 'Discord did not return an authorization code.');
     }
 
-    await tokenRequest({
+    const credentials = await tokenRequest({
       grant_type: 'authorization_code',
       code,
       code_verifier: verifier,
       redirect_uri: getRedirectUrl(),
     });
-    const user = await discordRequest('/oauth2/userinfo').catch(() => null);
-    auth.user = user ? {
-      id: user.sub || '',
-      username: user.preferred_username || user.nickname || user.name || user.sub || 'Discord user',
-    } : null;
-    await persistAuth();
-    return getAuthState();
+    const user = await fetchProfile(credentials.accessToken).catch(() => null);
+    const accountId = await saveAuthorizedAccount(credentials, user);
+    return { accountId, ...getAuthState() };
   } finally {
     await chrome.storage.session.remove(PENDING_STORAGE_KEY);
   }
 }
 
-export async function revokeAuthorization() {
+/**
+ * Refresh a saved account's username and avatar from Discord, at most once a day.
+ * Accounts saved before avatars, or whose avatar changed, pick it up this way.
+ * Resolves to whether anything shown for the account changed.
+ */
+export async function refreshAccountProfile(accountId, { maxAgeMs = PROFILE_MAX_AGE_MS } = {}) {
   await initializeAuth();
-  const token = auth?.refreshToken || auth?.accessToken;
-  const tokenType = auth?.refreshToken ? 'refresh_token' : 'access_token';
+  const account = findAccount(accountId);
+  if (!account || (account.profileCheckedAt && Date.now() - account.profileCheckedAt < maxAgeMs)) return false;
+  if (!profileRefreshes.has(accountId)) {
+    // The popup asks every second while open; a failing read must not repeat that often.
+    if (Date.now() - (profileAttempts.get(accountId) ?? -Infinity) < PROFILE_RETRY_MS) return false;
+    profileAttempts.set(accountId, Date.now());
+    const version = accountVersion(accountId);
+    const pending = (async () => {
+      const profile = await fetchProfile(await getAccessToken(false, accountId));
+      const current = findAccount(accountId);
+      if (!profile || !current || version !== accountVersion(accountId)) return false;
+      // Never attach another Discord user's profile to this saved account.
+      if (current.user?.id && profile.id !== current.user.id) return false;
+      const before = JSON.stringify(current.user);
+      current.user = { id: profile.id, username: profile.username, avatarUrl: profile.avatarUrl };
+      current.profileCheckedAt = Date.now();
+      await persistAccounts();
+      return JSON.stringify(current.user) !== before;
+    })().finally(() => profileRefreshes.delete(accountId));
+    profileRefreshes.set(accountId, pending);
+  }
+  return profileRefreshes.get(accountId);
+}
+
+export async function setActiveAccount(accountId) {
+  await initializeAuth();
+  if (accountId && !findAccount(accountId)) throw new Error('That Discord account is no longer saved. Add it again.');
+  activeAccountId = accountId || '';
+  await persistAccounts();
+}
+
+/** Forget a saved account and revoke its authorization. Local removal never waits on Discord. */
+export async function removeSavedAccount(accountId) {
+  await initializeAuth();
+  const account = findAccount(accountId);
+  if (!account) return;
+  const token = account.refreshToken || account.accessToken;
+  const tokenType = account.refreshToken ? 'refresh_token' : 'access_token';
   // Local sign-out must succeed even when Discord is offline or rate limiting.
   // Invalidate any refresh still in flight before removing the credentials.
-  authorizationVersion += 1;
-  auth = null;
-  await persistAuth();
-  if (token) {
-    const body = new URLSearchParams({
-      client_id: DISCORD_CLIENT_ID,
-      token,
-      token_type_hint: tokenType,
-    });
-    await fetch(`${API_BASE}/oauth2/token/revoke`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    }).catch(() => {});
-  }
+  accountVersions.set(accountId, accountVersion(accountId) + 1);
+  refreshPromises.delete(accountId);
+  accounts = accounts.filter(saved => saved !== account);
+  if (activeAccountId === accountId) activeAccountId = '';
+  await persistAccounts();
+  await revokeToken(token, tokenType);
+}
+
+/** Sign out of the active account. Other saved accounts are kept. */
+export async function revokeAuthorization() {
+  await initializeAuth();
+  if (activeAccountId) await removeSavedAccount(activeAccountId);
 }

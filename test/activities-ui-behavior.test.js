@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import * as validator from '../extension/core/activity-validator.js';
 import * as developerDiagnostics from '../extension/core/developer-diagnostics.js';
 import * as browserPlatform from '../extension/platform/browser-api.js';
-import { activityCatalogIconUrl, compareActivityVersions } from '../extension/core/activity-repository.js';
+import { activityCatalogBannerUrl, activityCatalogIconUrl, compareActivityVersions } from '../extension/core/activity-repository.js';
 
 class Element {
   constructor(tag = 'div') {
@@ -24,6 +24,7 @@ class Element {
     this.clientHeight = 300;
     this.classList = {
       add: (...names) => { this.className += ` ${names.join(' ')}`; },
+      remove: (...names) => { this.className = this.className.split(/\s+/).filter((name) => name && !names.includes(name)).join(' '); },
       contains: (name) => this.className.split(/\s+/).includes(name),
       toggle: (name, enabled) => {
         const names = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -38,10 +39,13 @@ class Element {
     for (const child of children) if (typeof child === 'object') child.parent = this;
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
   add(child) { this.append(child); }
   get options() { return this.children; }
   setAttribute(name, value) { this.attributes.set(name, String(value)); }
   getAttribute(name) { return this.attributes.get(name) ?? null; }
+  showModal() { this.open = true; }
+  close() { if (!this.open) return; this.open = false; this.emit('close'); }
   addEventListener(type, callback) { this.listeners.set(type, callback); }
   removeEventListener(type, callback) { if (this.listeners.get(type) === callback) this.listeners.delete(type); }
   emit(type, event = {}) { return this.listeners.get(type)?.({ target: this, ...event }); }
@@ -74,7 +78,7 @@ class Element {
 }
 
 async function createLibrary({ installed = [], catalog = null, developerMode = false, respond = null, narrow = false,
-  downloadActivityImpl = null, fetchCatalogImpl = null, repositoryPermission = true, firefox = false } = {}) {
+  downloadActivityImpl = null, fetchCatalogImpl = null, repositoryPermission = true, firefox = false, extensionVersion = '1.9.0' } = {}) {
   installed = structuredClone(installed);
   const [source, html] = await Promise.all([
     readFile(new URL('../extension/activities.js', import.meta.url), 'utf8'),
@@ -122,7 +126,7 @@ async function createLibrary({ installed = [], catalog = null, developerMode = f
   let polling;
   const chrome = {
     runtime: {
-      getManifest: () => ({ version: '1.9.0' }),
+      getManifest: () => ({ version: extensionVersion }),
       async sendMessage(message) {
         calls.push(message);
         if (respond) {
@@ -153,6 +157,7 @@ async function createLibrary({ installed = [], catalog = null, developerMode = f
     window: { matchMedia: () => ({ matches: narrow }) },
     matchMedia: () => ({ matches: narrow }),
     Option: class extends Element { constructor(label, value) { super('option'); this.textContent = label; this.value = value; } },
+    activityCatalogBannerUrl,
     activityCatalogIconUrl,
     compareActivityVersions,
     downloadActivity: downloadActivityImpl || (async () => { throw new Error('Unexpected package download'); }),
@@ -162,7 +167,7 @@ async function createLibrary({ installed = [], catalog = null, developerMode = f
     },
     readCatalogCache: async () => ({ catalog, fetchedAt: 0 }),
     requestHostPermissions: async () => true,
-    renderActivitySites: (await import('../extension/activity-sites-ui.js')).renderActivitySites,
+    ...(await import('../extension/activity-settings-ui.js')),
     setInterval: (callback) => { polling = callback; },
   });
   vm.runInContext(source.replace(/^import[\s\S]*?from '[^']+';\r?\n/gm, ''), context);
@@ -346,6 +351,26 @@ test('local installation focuses the selected Installed inspector after selectio
   assert.equal(ui.elements.get('activity-inspector').scrollIntoViewOptions.block, 'start');
 });
 
+test('a local package takes its banner from the chosen file, without a metadata declaration', async () => {
+  const ui = await createLibrary({ developerMode: true });
+  const files = ui.elements.get('local-files');
+  const bytes = Uint8Array.from([82, 73, 70, 70, 8, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32]);
+  const bannerFile = (name, content = bytes) => ({ name, size: content.length, arrayBuffer: async () => content.buffer });
+  files.files = [...packageFiles('with-banner'), bannerFile('banner.webp')];
+  await files.emit('change');
+  assert.match(ui.elements.get('selected-files').textContent, /ready to load/);
+  await ui.elements.get('load-local').emit('click');
+  const installed = ui.calls.find((message) => message.type === 'ACTIVITY_INSTALL').activityPackage;
+  assert.equal(installed.banner, `data:image/webp;base64,${Buffer.from(bytes).toString('base64')}`);
+  assert.equal(Object.hasOwn(installed.metadata, 'banner'), false);
+
+  // The file must be the image format its name says.
+  files.files = [...packageFiles('wrong-format'), bannerFile('banner.png')];
+  await files.emit('change');
+  assert.match(ui.elements.get('selected-files').textContent, /not a valid image\/png image/);
+  assert.equal(ui.elements.get('load-local').disabled, true);
+});
+
 test('repository installation focuses the selected Installed inspector', async () => {
   const entry = {
     id: 'remote-new', name: 'Remote New', description: 'Repository fixture', version: '1.0.0', apiVersion: 2,
@@ -512,6 +537,11 @@ async function selectRow(ui, view, id) {
   return row;
 }
 
+/** An Activity setting's input in the shared settings panel; the presence options come first. */
+function settingInput(node, id = 'label') {
+  return node.querySelectorAll('input').find((control) => control.dataset.activitySetting === id) || null;
+}
+
 function inspectorDetail(ui) {
   return ui.elements.get('inspector-content').querySelector('.activity-detail');
 }
@@ -523,7 +553,7 @@ function textContentTree(node) {
 test('a rejected Activity setting remains editable when the worker cannot refresh', async () => {
   const ui = await createLibrary({ installed: [record] });
   await showView(ui, 'installed');
-  const input = ui.elements.get('inspector-content').querySelector('input');
+  const input = settingInput(ui.elements.get('inspector-content'));
   input.value = 'Changed';
   ui.failSave();
   ui.failState();
@@ -536,7 +566,7 @@ test('a rejected Activity setting remains editable when the worker cannot refres
 test('a successful setting save survives a failed refresh and reports the refresh failure', async () => {
   const ui = await createLibrary({ installed: [record] });
   await showView(ui, 'installed');
-  const input = ui.elements.get('inspector-content').querySelector('input');
+  const input = settingInput(ui.elements.get('inspector-content'));
   input.value = 'Changed';
   ui.failState();
   await input.emit('change');
@@ -572,16 +602,14 @@ test('a successful setting save restores focus and text selection to that settin
     }
   } });
   await showView(ui, 'installed');
-  const original = ui.elements.get('inspector-content').querySelectorAll('input')
-    .find((control) => control.dataset.settingId === 'endpoint');
+  const original = settingInput(ui.elements.get('inspector-content'), 'endpoint');
   original.value = 'https://new.example.test/path';
   original.focus();
   original.setSelectionRange(8, 17);
 
   await original.emit('change');
 
-  const replacement = ui.elements.get('inspector-content').querySelectorAll('input')
-    .find((control) => control.dataset.settingId === 'endpoint');
+  const replacement = settingInput(ui.elements.get('inspector-content'), 'endpoint');
   assert.notEqual(replacement, original);
   assert.equal(replacement.value, 'https://new.example.test/path');
   assert.equal(ui.document.activeElement, replacement);
@@ -589,27 +617,71 @@ test('a successful setting save restores focus and text selection to that settin
   assert.deepEqual([replacement.selectionStart, replacement.selectionEnd], [8, 17]);
 });
 
+test('the Library shows the popup’s presence options beside the Activity’s own and saves them as preferences', async () => {
+  const configured = { ...record, settingsUi: { statusLabels: { artist: 'Channel' } }, preferences: { showPaused: false } };
+  let stored = [structuredClone(configured)];
+  let reject = true;
+  let ui;
+  ui = await createLibrary({ installed: stored, async respond(message) {
+    if (message.type === 'ACTIVITY_LIBRARY_STATE') {
+      return { ok: true, result: { installed: structuredClone(stored), userScriptsPermission: true } };
+    }
+    if (message.type === 'ACTIVITY_SET_PREFERENCES') {
+      if (reject) { reject = false; return { ok: false, error: 'Preference rejected' }; }
+      stored = stored.map((entry) => entry.id === message.id
+        ? { ...entry, preferences: { ...entry.preferences, ...message.preferences } } : entry);
+      ui?.setInstalled(stored);
+      return { ok: true, result: { id: message.id, preferences: stored[0].preferences } };
+    }
+  } });
+  await showView(ui, 'installed');
+  const content = ui.elements.get('inspector-content');
+  const preference = (id) => [...content.querySelectorAll('input'), ...content.querySelectorAll('select')]
+    .find((control) => control.dataset.activityPreference === id);
+  assert.ok(content.querySelector('.activity-settings-presence'));
+  assert.ok(content.querySelector('.activity-settings-activity'));
+  assert.ok(settingInput(content));
+  assert.equal(preference('showPaused').checked, false);
+  assert.deepEqual(preference('statusDisplay').children.map((option) => option.textContent), ['Activity name', 'Channel', 'Media title']);
+
+  const rejected = preference('showPaused');
+  rejected.checked = true;
+  await rejected.emit('change');
+  assert.equal(rejected.checked, false);
+  assert.equal(rejected.disabled, false);
+  assert.match(ui.elements.get('library-feedback').textContent, /Preference rejected/);
+
+  const paused = preference('showPaused');
+  paused.checked = true;
+  await paused.emit('change');
+  assert.deepEqual(ui.calls.filter((message) => message.type === 'ACTIVITY_SET_PREFERENCES').at(-1), {
+    type: 'ACTIVITY_SET_PREFERENCES', id: record.id, preferences: { showPaused: true },
+  });
+  assert.equal(preference('showPaused').checked, true);
+  assert.equal(ui.calls.some((message) => message.type === 'ACTIVITY_SET_SETTING'), false);
+});
+
 test('Library polling preserves text being edited in Activity settings', async () => {
   const ui = await createLibrary({ installed: [record] });
   await showView(ui, 'installed');
-  const input = ui.elements.get('inspector-content').querySelector('input');
+  const input = settingInput(ui.elements.get('inspector-content'));
   input.value = 'Unsaved text';
   ui.document.activeElement = input;
   ui.poll();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ui.elements.get('inspector-content').querySelector('input'), input);
+  assert.equal(settingInput(ui.elements.get('inspector-content')), input);
   assert.equal(input.value, 'Unsaved text');
 });
 
 test('a pending Library poll cannot replace a setting input when editing starts', async () => {
   const ui = await createLibrary({ installed: [record] });
   await showView(ui, 'installed');
-  const input = ui.elements.get('inspector-content').querySelector('input');
+  const input = settingInput(ui.elements.get('inspector-content'));
   ui.poll();
   input.value = 'Unsaved text';
   ui.document.activeElement = input;
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ui.elements.get('inspector-content').querySelector('input'), input);
+  assert.equal(settingInput(ui.elements.get('inspector-content')), input);
   assert.equal(input.value, 'Unsaved text');
 });
 
@@ -672,23 +744,103 @@ test('Discover, Installed, and Updates load V2 catalog icons from the pinned V2 
   }
 });
 
-test('Library heading decorates its icon wall with every catalog icon and no repeated neighbors', async () => {
-  for (const count of [2, 3, 5, 6, 14]) {
-    const entries = Array.from({ length: count }, (_, index) => `activity-${index}`).map((id) => ({
-      id, name: id, version: '1.0.0', apiVersion: 1, matches: [`https://${id}.example.test/*`], icon: `activities/${id}/icon.png`,
-    }));
-    const ui = await createLibrary({ catalog: { activities: entries } });
-    const sources = ui.elements.get('hero-wall').children.map((tile) => tile.querySelector('img')?.src);
-    assert.equal(sources.length, 24);
-    assert.deepEqual(new Set(sources), new Set(entries.map((entry) => activityCatalogIconUrl(entry))));
-    for (const [index, source] of sources.entries()) {
-      if (index % 6) assert.notEqual(source, sources[index - 1], `${count} icons: tile ${index} repeats its left neighbor`);
-      if (index >= 6) assert.notEqual(source, sources[index - 6], `${count} icons: tile ${index} repeats the tile above`);
+test('Cards and the Activity page show a catalog banner from its pinned revision and an installed banner from storage', async () => {
+  const state = pageAccessLibrary();
+  const entry = state.catalog.activities[0];
+  entry.banner = `activities/${entry.id}/banner.webp`;
+  entry.catalogSource = { repository: 'ChudForks/ChudPresence-Activities-V2', revision: 'b'.repeat(40) };
+  state.installed[0].banner = { sha256: 'c'.repeat(64) };
+  const stored = 'data:image/webp;base64,UklGRgQAAABXRUJQ';
+  const ui = await createLibrary({ ...state,
+    respond: (message) => message.type === 'ACTIVITY_BANNER' ? { ok: true, result: { banner: stored } } : undefined });
+  const published = `https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities-V2/${'b'.repeat(40)}/${entry.banner}`;
+  const banner = (view) => listRow(ui, view, entry.id).querySelector('.activity-banner');
+  assert.equal(banner('discover').src, published);
+  assert.equal(banner('updates').src, published);
+  assert.equal(banner('installed').src, stored);
+
+  // The banner replaces the icon's glow only once the image has loaded.
+  const card = listRow(ui, 'installed', entry.id);
+  assert.equal(card.classList.contains('has-banner'), false);
+  banner('installed').emit('load');
+  assert.equal(card.classList.contains('has-banner'), true);
+
+  // The installed image is asked for once, however often the Library polls or redraws its card.
+  ui.setInstalled([{ ...state.installed[0], status: 'detected' }]);
+  await ui.poll();
+  await new Promise((resolve) => setImmediate(resolve));
+  const redrawn = listRow(ui, 'installed', entry.id);
+  assert.notEqual(redrawn, card);
+  assert.equal(redrawn.querySelector('.activity-banner').src, stored);
+  assert.equal(redrawn.classList.contains('has-banner'), true, 'a banner already shown returns without fading in again');
+  assert.equal(ui.calls.filter((message) => message.type === 'ACTIVITY_BANNER').length, 1);
+
+  await listRow(ui, 'discover', entry.id).querySelector('.activity-select').emit('click');
+  assert.equal(inspectorDetail(ui).querySelector('.detail-banner').src, published);
+
+  // A banner that cannot load leaves the card looking like one without a banner.
+  const discoverCard = listRow(ui, 'discover', entry.id);
+  banner('discover').emit('load');
+  assert.equal(discoverCard.classList.contains('has-banner'), true);
+  banner('discover').emit('error');
+  assert.equal(discoverCard.classList.contains('has-banner'), false);
+  assert.equal(banner('discover'), null);
+
+  // An Activity without a banner keeps its card as it was.
+  const plain = await createLibrary(pageAccessLibrary());
+  assert.equal(listRow(plain, 'discover', entry.id).querySelector('.activity-banner'), null);
+  assert.equal(plain.calls.some((message) => message.type === 'ACTIVITY_BANNER'), false);
+});
+
+test('Library heading orbits one tile for each catalog Activity, shared between its three rings', async () => {
+  const room = [7, 12, 17];
+  const catalogOf = (count) => ({ activities: Array.from({ length: count }, (_, index) => `activity-${index}`).map((id) => ({
+    id, name: id, version: '1.0.0', apiVersion: 1, matches: [`https://${id}.example.test/*`], icon: `activities/${id}/icon.png`,
+  })) });
+  const ringOf = (tile) => Number(/\bring-(\d)\b/.exec(tile.className)[1]) - 1;
+  for (const count of [1, 2, 3, 5, 6, 14, 17, 35, 36, 50]) {
+    const { activities } = catalogOf(count);
+    const ui = await createLibrary({ catalog: { activities } });
+    const tiles = ui.elements.get('hero-wall').children;
+    assert.equal(tiles.length, Math.min(count, 36), `${count} Activities`);
+    assert.deepEqual(tiles.map((tile) => tile.querySelector('img').src), activities.slice(0, 36).map((entry) => activityCatalogIconUrl(entry)));
+    const rings = room.map((_, ring) => tiles.filter((tile) => ringOf(tile) === ring).length);
+    for (const [ring, tilesOnRing] of rings.entries()) {
+      assert.ok(tilesOnRing <= room[ring], `${count} Activities: ring ${ring + 1} holds ${tilesOnRing}`);
+      assert.ok(Math.abs(tilesOnRing - Math.min(count, 36) * room[ring] / 36) < 1, `${count} Activities: ring ${ring + 1} holds ${tilesOnRing}`);
     }
+    if (count >= 3) assert.ok(rings.every(Boolean), `${count} Activities leave a ring empty`);
   }
   const empty = await createLibrary();
-  assert.equal(empty.elements.get('hero-wall').children.length, 24);
-  assert.equal(empty.elements.get('hero-wall').querySelector('img'), null);
+  assert.equal(empty.elements.get('hero-wall').children.length, 0);
+});
+
+test('Library heading follows the catalog: tiles join and leave with its Activities, and a refresh keeps them in place', async () => {
+  const entries = Array.from({ length: 4 }, (_, index) => `activity-${index}`).map((id) => ({
+    id, name: id, version: '1.0.0', apiVersion: 1, matches: [`https://${id}.example.test/*`], icon: `activities/${id}/icon.png`,
+    catalogSource: { repository: 'ChudForks/ChudPresence-Activities-V2', revision: 'b'.repeat(40) },
+  }));
+  let next = { activities: entries.slice(0, 3) };
+  const ui = await createLibrary({ catalog: next, fetchCatalogImpl: async () => ({ catalog: next, fetchedAt: 1 }) });
+  const wall = ui.elements.get('hero-wall');
+  const sources = () => wall.children.map((tile) => tile.querySelector('img').src);
+  const refresh = async () => {
+    await ui.elements.get('refresh-catalog').emit('click');
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  assert.deepEqual(sources(), next.activities.map((entry) => activityCatalogIconUrl(entry)));
+  const before = [...wall.children];
+  // A new revision of the same Activities moves every icon address.
+  next = { activities: entries.slice(0, 3).map((entry) => ({ ...entry, catalogSource: { ...entry.catalogSource, revision: 'c'.repeat(40) } })) };
+  await refresh();
+  assert.deepEqual(sources(), next.activities.map((entry) => activityCatalogIconUrl(entry)));
+  assert.ok(wall.children.every((tile, index) => tile === before[index]), 'a refresh must not redraw tiles that stay');
+  next = { activities: entries };
+  await refresh();
+  assert.deepEqual(sources(), entries.map((entry) => activityCatalogIconUrl(entry)));
+  next = { activities: entries.slice(2) };
+  await refresh();
+  assert.deepEqual(sources(), entries.slice(2).map((entry) => activityCatalogIconUrl(entry)));
 });
 
 test('Live diagnostics update without replacing unchanged rows or the selected inspector', async () => {
@@ -715,7 +867,7 @@ test('Installed inspector keeps its controls when only diagnostic keys change', 
   const ui = await createLibrary({ installed: records, developerMode: true });
   await showView(ui, 'installed');
   const detail = inspectorDetail(ui);
-  const setting = detail.querySelector('input');
+  const setting = settingInput(detail);
   const updated = diagnosticRecords();
   updated[0].settings = records[0].settings;
   updated[0].activityLogs.push({ timestamp: '2026-10-15T12:00:05Z', level: 'info', args: ['Installed-only diagnostic marker'] });
@@ -725,7 +877,7 @@ test('Installed inspector keeps its controls when only diagnostic keys change', 
   ui.poll();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(inspectorDetail(ui), detail);
-  assert.equal(inspectorDetail(ui).querySelector('input'), setting);
+  assert.equal(settingInput(inspectorDetail(ui)), setting);
   assert.match(ui.elements.get('developer-log-output').value, /Installed-only diagnostic marker/);
 });
 
@@ -846,6 +998,51 @@ test('The inspector states V1 trust clearly and lists V2 page reads and network 
   ]);
   assert.match(textContentTree(sandboxed), /Additional network access is requested for these declared origins/);
   assert.match(textContentTree(sandboxed), /https:\/\/api\.example\.test\/\*/);
+});
+
+test('The inspector discloses a declared page title and names the setting that releases it', async () => {
+  const entry = (id, extra) => ({ id, name: id, version: '1.0.0', apiVersion: 2, matches: [`https://${id}.example.test/*`], ...extra });
+  const ui = await createLibrary({ catalog: { activities: [
+    entry('always-title', { pageAccess: { url: true, title: true } }),
+    entry('gated-title', { pageAccess: { title: { setting: 'shareTitle' } },
+      settings: [{ id: 'shareTitle', type: 'boolean', label: 'Show the chat title', default: false }] }),
+    entry('unlabelled-gate', { pageAccess: { title: { setting: 'shareTitle' } } }),
+    entry('no-title', { pageAccess: { url: true, title: false } }),
+  ] } });
+  const reads = async (id) => {
+    await selectRow(ui, 'discover', id);
+    return inspectorDetail(ui).querySelector('.page-access-list').children.map((item) => item.textContent);
+  };
+  assert.deepEqual(await reads('always-title'), ['Page origin and path', 'Page title (the text on the browser tab)']);
+  assert.deepEqual(await reads('gated-title'),
+    ['Page title (the text on the browser tab), only while its “Show the chat title” setting is on']);
+  assert.deepEqual(await reads('unlabelled-gate'),
+    ['Page title (the text on the browser tab), only while its “shareTitle” setting is on']);
+  assert.deepEqual(await reads('no-title'), ['Page origin and path']);
+});
+
+test('An Activity the catalog loader could not read is listed as unavailable with no access details', async () => {
+  const ui = await createLibrary({ catalog: { activities: [
+    { id: 'newer-activity', name: 'Newer Activity', description: 'Uses a later API addition.', version: '1.0.0', apiVersion: 2,
+      minExtensionVersion: '99.0.0', unsupportedBy: '2.2.0' },
+    { id: 'unversioned-activity', name: 'Unversioned Activity', version: '1.0.0', apiVersion: 2, unsupportedBy: '2.2.0' },
+  ] } });
+  const detail = inspectorDetail(ui);
+  assert.equal(detail.dataset.activityId, 'newer-activity');
+  const install = detail.querySelector('.activity-install-action');
+  assert.equal(install.textContent, 'Unavailable');
+  assert.equal(install.disabled, true);
+  assert.match(textContentTree(detail), /Requires ChudPresence v99.0.0 or newer/);
+  assert.equal(detail.querySelector('.trust-label').textContent, 'Needs a newer ChudPresence');
+  assert.match(textContentTree(detail), /cannot read this Activity’s catalog entry.*Update ChudPresence to review and install it./);
+  assert.equal(detail.querySelector('.card-page-access'), null);
+  assert.equal(detail.querySelector('.section-websites'), null);
+  assert.doesNotMatch(textContentTree(detail), /Runs in a sandbox|No page reads|No additional network origins|Supported websites/);
+
+  await selectRow(ui, 'discover', 'unversioned-activity');
+  const unversioned = inspectorDetail(ui);
+  assert.equal(unversioned.querySelector('.activity-install-action').disabled, true);
+  assert.match(textContentTree(unversioned), /Requires a newer version of ChudPresence/);
 });
 
 test('Activity rows select one item and support Arrow, Home, and End navigation', async () => {
@@ -1076,6 +1273,112 @@ test('quick Add respects compatibility and prevents repeated clicks while a down
   assert.equal(ui.elements.get('activity-inspector').hidden, true);
 });
 
+function limitedCatalogEntry(overrides = {}) {
+  return {
+    id: 'limited', name: 'Limited', description: 'Needs a newer ChudPresence for everything', version: '1.1.0', apiVersion: 2,
+    matches: ['https://limited.example.test/*'], pageAccess: { url: true },
+    minExtensionVersion: '2.2.0', recommendedExtensionVersion: '2.4.0',
+    optionalFeatures: [
+      { name: 'Alternative display', description: 'Names the series first.', minExtensionVersion: '2.3.0' },
+      { name: 'Chapters', minExtensionVersion: '2.4.0' },
+    ],
+    ...overrides,
+  };
+}
+
+test('an Activity that works without some features names them and installs only after Install anyway', async () => {
+  const entry = limitedCatalogEntry();
+  const downloads = [];
+  const ui = await createLibrary({ extensionVersion: '2.2.0', catalog: { activities: [entry, ...simpleCatalogEntries()] },
+    async downloadActivityImpl(id) {
+      downloads.push(id);
+      return { metadata: entry, source: 'ChudPresence.clear();' };
+    } });
+  const dialog = ui.elements.get('missing-features-dialog');
+  await selectRow(ui, 'discover', 'limited');
+  const page = textContentTree(inspectorDetail(ui));
+  assert.match(page, /Limited works with this version of ChudPresence, but these features stay off until you have ChudPresence v2\.4\.0 or newer:/);
+  assert.match(page, /Alternative display/);
+  assert.match(page, /Names the series first\./);
+  assert.match(page, /Needs v2\.3\.0/);
+  assert.match(page, /Chapters/);
+  assert.match(page, /Recommended ChudPresence v2\.4\.0/);
+  assert.equal(inspectorDetail(ui).querySelector('.activity-install-action').disabled, false);
+
+  await inspectorDetail(ui).querySelector('.activity-install-action').emit('click');
+  assert.equal(dialog.open, true);
+  assert.deepEqual(downloads, [], 'nothing is downloaded before the person chooses');
+  assert.equal(ui.permissionRequests.length, 0);
+  assert.equal(ui.elements.get('missing-features-eyebrow').textContent, 'Works with ChudPresence v2.2.0');
+  assert.equal(ui.elements.get('missing-features-title').textContent, 'Some features need ChudPresence v2.4.0');
+  assert.match(textContentTree(ui.elements.get('missing-features-list')), /Alternative display.*Chapters/);
+  assert.equal(ui.elements.get('confirm-missing-features').textContent, 'Install anyway');
+  await ui.elements.get('cancel-missing-features').emit('click');
+  assert.equal(dialog.open, false);
+  assert.deepEqual(downloads, []);
+
+  // The quick Add on a card asks the same question.
+  await listRow(ui, 'discover', 'limited').querySelector('.activity-quick-action').emit('click');
+  assert.equal(dialog.open, true);
+  ui.elements.get('confirm-missing-features').emit('click');
+  assert.equal(dialog.open, false);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(downloads, ['limited']);
+  assert.equal(ui.calls.filter(message => message.type === 'ACTIVITY_INSTALL').length, 1);
+
+  // An Activity with every feature available installs straight away.
+  await listRow(ui, 'discover', 'alpha').querySelector('.activity-quick-action').emit('click');
+  assert.equal(dialog.open, false);
+});
+
+test('missing features follow the running version, and an update that turns nothing new off asks nothing', async () => {
+  const one = await createLibrary({ extensionVersion: '2.3.0', catalog: { activities: [limitedCatalogEntry()] } });
+  await selectRow(one, 'discover', 'limited');
+  const page = textContentTree(inspectorDetail(one));
+  assert.match(page, /this feature stays off until you have ChudPresence v2\.4\.0 or newer:/);
+  assert.doesNotMatch(page, /Alternative display/);
+  assert.doesNotMatch(page, /Needs v/, 'one missing feature needs no version of its own');
+
+  for (const extensionVersion of ['2.4.0', '2.5.0']) {
+    const current = await createLibrary({ extensionVersion, catalog: { activities: [limitedCatalogEntry()] } });
+    await selectRow(current, 'discover', 'limited');
+    assert.equal(inspectorDetail(current).querySelector('.missing-features'), null, extensionVersion);
+  }
+  // Below the minimum the Activity is unavailable, not limited.
+  const old = await createLibrary({ extensionVersion: '2.1.3', catalog: { activities: [limitedCatalogEntry()] } });
+  await selectRow(old, 'discover', 'limited');
+  assert.equal(inspectorDetail(old).querySelector('.missing-features'), null);
+  assert.equal(inspectorDetail(old).querySelector('.activity-install-action').disabled, true);
+  // A recommended version without a feature list still says something is off.
+  const vague = await createLibrary({ extensionVersion: '2.2.0',
+    catalog: { activities: [limitedCatalogEntry({ optionalFeatures: undefined })] } });
+  await selectRow(vague, 'discover', 'limited');
+  assert.match(textContentTree(inspectorDetail(vague)), /some of its features stay off until you have ChudPresence v2\.4\.0 or newer\./);
+
+  const installed = {
+    ...limitedCatalogEntry({ version: '1.0.0' }), enabled: true, status: 'waiting', source: { type: 'repository' },
+    missingFeatures: { recommendedVersion: '2.4.0', features: [
+      { name: 'Alternative display', minExtensionVersion: '2.3.0' }, { name: 'Chapters', minExtensionVersion: '2.4.0' }] },
+  };
+  const downloads = [];
+  const updating = await createLibrary({ extensionVersion: '2.2.0', installed: [installed],
+    catalog: { activities: [limitedCatalogEntry()] },
+    async downloadActivityImpl(id) { downloads.push(id); return { metadata: limitedCatalogEntry(), source: 'ChudPresence.clear();' }; } });
+  await showView(updating, 'updates');
+  await inspectorDetail(updating).querySelector('.activity-install-action').emit('click');
+  assert.equal(updating.elements.get('missing-features-dialog').open, false);
+  assert.deepEqual(downloads, ['limited']);
+
+  // An update that turns off a feature the installed version had asks first, as an update.
+  const adding = await createLibrary({ extensionVersion: '2.2.0', installed: [{ ...installed, missingFeatures: null }],
+    catalog: { activities: [limitedCatalogEntry()] } });
+  await showView(adding, 'updates');
+  await inspectorDetail(adding).querySelector('.activity-install-action').emit('click');
+  assert.equal(adding.elements.get('missing-features-dialog').open, true);
+  assert.equal(adding.elements.get('confirm-missing-features').textContent, 'Update anyway');
+});
+
 test('quick removal keeps focus on the next Installed card and the tab when the list becomes empty', async () => {
   let stored = simpleCatalogEntries().slice(0, 2).map(entry => ({ ...entry, source: { type: 'repository' } }));
   const ui = await createLibrary({ installed: stored, async respond(message) {
@@ -1264,10 +1567,10 @@ test('Paused runtime snapshots remain unchanged when an Activity setting is save
   pause.checked = true;
   await pause.emit('change');
   await showView(ui, 'installed');
-  const setting = ui.elements.get('inspector-content').querySelector('input');
+  const setting = settingInput(ui.elements.get('inspector-content'));
   ui.poll();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ui.elements.get('inspector-content').querySelector('input'), setting);
+  assert.equal(settingInput(ui.elements.get('inspector-content')), setting);
   setting.value = 'Saved while paused';
   ui.failState();
   await setting.emit('change');

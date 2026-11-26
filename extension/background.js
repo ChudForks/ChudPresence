@@ -32,6 +32,12 @@ registerOnboarding(browserApi);
 const activityRegistry = new ActivityRegistry();
 const presenceSession = createPresenceSession({ storage: chrome.storage.session });
 const navigationClears = new Map();
+// Documents that said they are about to unload (Firefox only). Their reports
+// are kept but not published until the hold ends or the document really goes.
+const unloadingDocuments = new Map();
+// Long enough for every tab of a closing window to be asked in turn, short
+// enough that a page which stayed open after all gets its presence back soon.
+const UNLOADING_HOLD_MS = 3_000;
 const ACTIVITY_PRUNE_ALARM = 'activity-prune-stale';
 let activeTabId = null;
 let selectedSource = null;
@@ -74,6 +80,9 @@ const activityManager = new ActivityManager({
     cancelNavigationClears(null, tabId, null, frameId);
     void activityManager.checkpointSession?.();
     schedulePublish();
+  },
+  onUnloading(activityId, tabId, documentId, frameId) {
+    holdUnloadingDocument(activityId, tabId, documentId, frameId);
   },
   onClear(activityId, tabId, documentId, frameId, { closing = false, navigationGraceMs = 0 } = {}) {
     if (closing && navigationGraceMs > 0 && deferNavigationClear(activityId, tabId, documentId, frameId, navigationGraceMs)) return;
@@ -143,6 +152,7 @@ async function loadSettings() {
   settings = normalizeSettings(stored);
   priorityRules = normalizeActivityPriorityRules(stored[ACTIVITY_PRIORITY_STORAGE_KEY]);
   if (!settings.enabled) discardNavigationClears();
+  void Promise.resolve(presencePublisher.setPublishToAllAccounts?.(settings.publishToAllAccounts)).catch(() => {});
 }
 
 function cancelNavigationClears(activityId = null, tabId = null, documentId = null, frameId = null) {
@@ -178,12 +188,39 @@ function deferNavigationClear(activityId, tabId, documentId, frameId, graceMs) {
   return true;
 }
 
-function currentTrack() {
-  const eligible = activityRegistry.candidates((track, tabId) => foreground.allows(tabId, track) && isTrackAllowed(
+function unloadingKey(activityId, tabId, documentId, frameId) {
+  return JSON.stringify([activityId, tabId, documentId, frameId]);
+}
+
+function isPublishable(track, tabId, entry) {
+  return !unloadingDocuments.has(unloadingKey(track?.activityId, tabId, entry?.documentId, entry?.frameId)) &&
+    foreground.allows(tabId, track) && isTrackAllowed(
     track,
     settings,
     track?.activityId ? activityManager.preferencesFor(track.activityId) : null,
-  ));
+  );
+}
+
+// Firefox drops this extension's requests once the browser starts to quit, so
+// the Discord session has to be deleted while a closing page still holds its
+// beforeunload open. The page may also stay: its report is only withheld, and
+// published again when the hold ends with the document still there.
+function holdUnloadingDocument(activityId, tabId, documentId, frameId) {
+  if (!activityRegistry.hasActivity(activityId, tabId, documentId, frameId)) return;
+  const key = unloadingKey(activityId, tabId, documentId, frameId);
+  if (unloadingDocuments.has(key)) return; // Repeated signals cannot extend the hold.
+  unloadingDocuments.set(key, setTimeout(() => {
+    unloadingDocuments.delete(key);
+    if (activityRegistry.hasActivity(activityId, tabId, documentId, frameId)) void publishCurrentActivity().catch(() => {});
+  }, UNLOADING_HOLD_MS));
+  // While another tab can still share, wait for this document to really close:
+  // an update sent now could hold up the deletion the last closing tab asks for.
+  if (activityRegistry.candidates(isPublishable).length) return;
+  void publishCurrentActivity({ closing: true, keepAppSession: true }).catch(() => {});
+}
+
+function currentTrack() {
+  const eligible = activityRegistry.candidates(isPublishable);
   const selected = selectPriorityActivity(eligible, { rules: priorityRules, viewedTabId: foreground.selectedTabId(),
     previous: selectedSource || activeTabId });
   activeTabId = selected.tabId;
@@ -194,15 +231,13 @@ function currentTrack() {
 }
 
 function localPresenceIntent(track) {
-  return presenceSession.createIntent(
+  const details = presenceDetailsForTrack(
     track,
-    Date.now(),
-    presenceDetailsForTrack(
-      track,
-      settings,
-      track?.activityId ? activityManager.preferencesFor(track.activityId) : null,
-    ),
+    settings,
+    track?.activityId ? activityManager.preferencesFor(track.activityId) : null,
   );
+  const logo = track?.activityId ? activityManager.presenceLogoFor(track.activityId) : '';
+  return presenceSession.createIntent(track, Date.now(), logo ? { ...details, logo } : details);
 }
 
 function diagnosticForState(installed, track) {
@@ -230,7 +265,7 @@ function setAction(track) {
   chrome.action.setTitle({ title: title ? `${title}${suffix}` : EXTENSION_NAME });
 }
 
-async function publishCurrentActivity({ closing = false, delayClear = false } = {}) {
+async function publishCurrentActivity({ closing = false, delayClear = false, keepAppSession = false } = {}) {
   if (!activityStateReady) await ensureActivityReady();
   const track = currentTrack();
   void activityManager.checkpointSession?.();
@@ -241,7 +276,8 @@ async function publishCurrentActivity({ closing = false, delayClear = false } = 
     return;
   }
   transientClear.cancel();
-  if (!intent) presenceSession.clear();
+  // A withheld report may be published again: it keeps its elapsed time.
+  if (!intent && !keepAppSession) presenceSession.clear();
   const applicationId = applicationIdForPresence();
   delivery = await presencePublisher.publish(intent, applicationId, { closing });
 }
@@ -254,6 +290,17 @@ async function connectDiscord() {
 
 async function disconnectDiscord() {
   delivery = await presencePublisher.disconnect();
+  return delivery;
+}
+
+async function switchDiscordAccount(accountId) {
+  delivery = await presencePublisher.switchAccount(accountId);
+  await publishCurrentActivity();
+  return delivery;
+}
+
+async function removeDiscordAccount(accountId) {
+  delivery = await presencePublisher.removeAccount(accountId);
   return delivery;
 }
 
@@ -335,6 +382,9 @@ async function handleActivityLibraryMessage(message) {
     priorityRules = rules;
     await publishCurrentActivity();
     return { priorityRules, selectionDiagnostics };
+  }
+  if (message.type === 'ACTIVITY_BANNER') {
+    return { banner: await activityManager.banner(message.id) };
   }
   if (message.type === 'ACTIVITY_INSTALL') {
     const result = await activityManager.install(message.activityPackage);
@@ -457,6 +507,8 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     'GET_DISCORD_SETUP',
     'CONNECT_DISCORD',
     'DISCONNECT_DISCORD',
+    'SWITCH_DISCORD_ACCOUNT',
+    'REMOVE_DISCORD_ACCOUNT',
   ].includes(message?.type);
   const sentByExtensionPage = String(sender.url || '').startsWith(chrome.runtime.getURL(''));
   if (privilegedDiscordMessage && !sentByExtensionPage) {
@@ -481,6 +533,7 @@ function handleRuntimeMessage(message, sender, sendResponse) {
   const libraryMessage = [
     'ACTIVITY_LIBRARY_STATE',
     'ACTIVITY_SET_PRIORITY',
+    'ACTIVITY_BANNER',
     'ACTIVITY_INSTALL',
     'ACTIVITY_REMOVE',
     'ACTIVITY_RELOAD',
@@ -531,6 +584,8 @@ function handleRuntimeMessage(message, sender, sendResponse) {
       sendResponse({ ok: false, error: 'State diagnostics are only available on extension pages.' });
       return false;
     }
+    // The popup polls this while open: a good time to pick up a changed avatar.
+    presencePublisher.refreshProfile?.();
     activityManager.status().then((state) => {
       delivery = presencePublisher.status();
       const track = currentTrack();
@@ -562,6 +617,19 @@ function handleRuntimeMessage(message, sender, sendResponse) {
 
   if (message?.type === 'DISCONNECT_DISCORD') {
     disconnectDiscord()
+      .then(async () => sendResponse({ ok: true, delivery, setup: await presencePublisher.setup() }))
+      .catch((error) => sendResponse({ ok: false, error: error.message, delivery: presencePublisher.status() }));
+    return true;
+  }
+
+  if (message?.type === 'SWITCH_DISCORD_ACCOUNT' || message?.type === 'REMOVE_DISCORD_ACCOUNT') {
+    const accountId = typeof message.accountId === 'string' && message.accountId.length <= 128 ? message.accountId : '';
+    if (!accountId) {
+      sendResponse({ ok: false, error: 'Choose a saved Discord account.' });
+      return false;
+    }
+    const operation = message.type === 'SWITCH_DISCORD_ACCOUNT' ? switchDiscordAccount : removeDiscordAccount;
+    operation(accountId)
       .then(async () => sendResponse({ ok: true, delivery, setup: await presencePublisher.setup() }))
       .catch((error) => sendResponse({ ok: false, error: error.message, delivery: presencePublisher.status() }));
     return true;

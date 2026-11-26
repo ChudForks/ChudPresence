@@ -224,8 +224,15 @@ function activityRequest(manager, operation, payload = {}, requestId = 'test-req
   };
 }
 
+// The bundled YouTube Activity always ships with the extension that installs it.
+async function withShippedExtensionVersion(fake) {
+  const { version } = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
+  fake.api.runtime.getManifest = () => ({ version });
+  return fake;
+}
+
 test('bundled YouTube installs when user scripts become available and stays removed', async () => {
-  const fake = createFakeApi();
+  const fake = await withShippedExtensionVersion(createFakeApi());
   fake.permissions.add('https://www.youtube.com/*');
   fake.permissions.add('https://youtube.com/*');
   fake.permissions.delete('userScripts');
@@ -237,6 +244,12 @@ test('bundled YouTube installs when user scripts become available and stays remo
   });
   assert.equal(bundled.metadata.id, 'youtube');
   assert.match(bundled.icon, /^data:image\/png;base64,/);
+  // The banner is a package file. Metadata that named it could not be installed by earlier extensions.
+  assert.equal(Object.hasOwn(bundled.metadata, 'banner'), false);
+  // Its own presence logo is metadata, which extensions before 2.2.0 reject.
+  assert.equal(bundled.metadata.presence.logo, 'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/main/activities/youtube/icon.png');
+  assert.equal(bundled.metadata.minExtensionVersion, '2.2.0');
+  assert.match(bundled.banner, /^data:image\/webp;base64,/);
 
   const options = {
     manager, storage: fake.api.storage.local, api: fake.api, loadPackage: async () => bundled,
@@ -246,6 +259,7 @@ test('bundled YouTube installs when user scripts become available and stays remo
   fake.permissions.add('userScripts');
   assert.equal(await ensureBundledYouTubeInstalled(options), 'installed');
   assert.equal((await manager.get('youtube')).source.type, 'bundled');
+  assert.equal(await manager.banner('youtube'), bundled.banner);
   assert.equal(fake.scripts.has('chudpresence-activity-youtube'), true);
   assert.equal(fake.data[DEFAULT_YOUTUBE_DECISION_KEY], 'installed');
   assert.equal(await ensureBundledYouTubeInstalled(options), 'installed');
@@ -260,7 +274,7 @@ test('bundled YouTube installs when user scripts become available and stays remo
 });
 
 test('a newer bundled YouTube Activity updates an installed copy without enabling a disabled one', async () => {
-  const fake = createFakeApi();
+  const fake = await withShippedExtensionVersion(createFakeApi());
   fake.permissions.add('https://www.youtube.com/*');
   fake.permissions.add('https://youtube.com/*');
   const manager = new ActivityManager({ api: fake.api });
@@ -1301,13 +1315,21 @@ test('returns structured errors for invalid reports and unsupported runtime requ
     tab: { id: 5 }, documentId: 'doc-a', url: 'https://example.com/watch/1',
   };
   assert.deepEqual(await manager.handleUserScriptMessage(
-    activityRequest(manager, 'presence.report', { report: { kind: 'video', media: { title: 'Bad' }, source: 'spoof' } }, 'bad-report'),
+    activityRequest(manager, 'presence.report', { report: { kind: 'music', media: { title: 'Bad' } } }, 'bad-report'),
     sender,
   ), {
     ok: false,
     requestId: 'bad-report',
-    error: { code: 'invalid_report', message: 'Activity report contains unsupported field source.' },
+    error: { code: 'invalid_report', message: 'kind must be one of the supported generic Activity kinds.' },
   });
+  // A field this version does not know is a later addition: it is left out, never passed on.
+  assert.deepEqual(await manager.handleUserScriptMessage(
+    activityRequest(manager, 'presence.report', { report: { kind: 'video', media: { title: 'Later' }, source: 'spoof' } }, 'later-report'),
+    sender,
+  ), { ok: true, requestId: 'later-report', data: { accepted: true } });
+  const [summary] = await manager.listInstalled();
+  assert.deepEqual(summary.ignoredReportFields, ['source']);
+  assert.equal(JSON.stringify(summary.normalizedReport).includes('spoof'), false);
   assert.deepEqual(await manager.handleUserScriptMessage(
     activityRequest(manager, 'storage.get', { key: 'secret' }, 'unknown-request'),
     sender,
@@ -2279,11 +2301,13 @@ test('persists and lists per-Activity presence preferences', async () => {
     showArtwork: true,
     showTimestamps: true,
     showButtons: true,
+    alternativeDisplay: false,
   });
   const saved = await manager.setPreferences('sample-activity', {
     showPaused: false,
     statusDisplay: 'track',
     showArtwork: false,
+    alternativeDisplay: true,
   });
   assert.deepEqual(saved.preferences, {
     showPaused: false,
@@ -2291,7 +2315,10 @@ test('persists and lists per-Activity presence preferences', async () => {
     showArtwork: false,
     showTimestamps: true,
     showButtons: true,
+    alternativeDisplay: true,
   });
+  await assert.rejects(manager.setPreferences('sample-activity', { alternativeDisplay: 'yes' }),
+    /alternativeDisplay must be a boolean/);
   assert.deepEqual((await manager.listInstalled())[0].preferences, saved.preferences);
   assert.deepEqual(manager.preferencesFor('sample-activity'), saved.preferences);
 });
@@ -2428,6 +2455,67 @@ test('stores and exposes an optional package-local service icon', async () => {
   assert.equal((await manager.listInstalled())[0].icon, icon);
   await assert.rejects(manager.install({ ...activity, icon: 'data:image/svg+xml;base64,PHN2Zz4=' }), /base64 PNG/);
   await assert.rejects(manager.install({ ...activity, icon: undefined }), /supplied together/);
+});
+
+test('stores a package banner apart from its record and serves it on request', async () => {
+  const fake = createFakeApi();
+  const manager = new ActivityManager({ api: fake.api });
+  const bytes = Buffer.from([82, 73, 70, 70, 8, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 32]);
+  const banner = `data:image/webp;base64,${bytes.toString('base64')}`;
+  const sha256 = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+  const bannerKeys = () => Object.keys(fake.data).filter((key) => key.startsWith('chudpresence.activityBanner:'));
+  const activity = activityPackage();
+  activity.banner = banner;
+
+  await manager.install(activity);
+  assert.deepEqual((await manager.get('sample-activity')).banner, { type: 'image/webp', sha256 });
+  assert.deepEqual((await manager.listInstalled())[0].banner, { sha256 });
+  assert.equal(JSON.stringify(fake.data.installedActivities).includes(bytes.toString('base64')), false,
+    'the image is not written with the Activity records');
+  assert.deepEqual(bannerKeys(), ['chudpresence.activityBanner:sample-activity']);
+  assert.equal(await manager.banner('sample-activity'), banner);
+  assert.equal(await manager.banner('another-activity'), '');
+  assert.equal(await manager.banner('../sample-activity'), '');
+
+  await assert.rejects(manager.install({ ...activity, banner: banner.replace('image/webp', 'image/png') }), /not a valid image\/png image/);
+  await assert.rejects(manager.install({ ...activity, banner: 'data:image/webp;base64,iVBORw0KGgo=' }), /not a valid image\/webp image/);
+  await assert.rejects(manager.install({ ...activity, banner: 'data:image/svg+xml;base64,PHN2Zz4=' }), /PNG, JPEG, or WebP/);
+  await assert.rejects(manager.install({ ...activity, metadata: { ...activity.metadata, banner: 'banner.webp' } }),
+    /unsupported field banner/);
+  assert.equal(await manager.banner('sample-activity'), banner, 'a rejected package leaves the installed banner alone');
+
+  // A stored image that no longer matches the installed record is not shown.
+  fake.data['chudpresence.activityBanner:sample-activity'].sha256 = '0'.repeat(64);
+  assert.equal(await manager.banner('sample-activity'), '');
+
+  const withoutBanner = activityPackage();
+  withoutBanner.metadata.version = '1.0.1';
+  await manager.install(withoutBanner);
+  assert.equal((await manager.listInstalled())[0].banner, null);
+  assert.deepEqual(bannerKeys(), [], 'an update without a banner removes the old one');
+
+  await manager.install({ ...activity, metadata: { ...activity.metadata, version: '1.0.2' } });
+  assert.equal(await manager.banner('sample-activity'), banner);
+  assert.equal(await manager.remove('sample-activity'), true);
+  assert.deepEqual(bannerKeys(), [], 'removing an Activity removes its banner');
+});
+
+test('an Activity still installs when its banner cannot be stored', async () => {
+  const fake = createFakeApi();
+  const manager = new ActivityManager({ api: fake.api });
+  const activity = activityPackage();
+  activity.banner = `data:image/jpeg;base64,${Buffer.from([255, 216, 255, 224, 0, 16]).toString('base64')}`;
+  const set = fake.api.storage.local.set;
+  fake.api.storage.local.set = async (values) => {
+    if (Object.keys(values).some((key) => key.startsWith('chudpresence.activityBanner:'))) throw new Error('QUOTA_BYTES quota exceeded');
+    return set(values);
+  };
+
+  await manager.install(activity);
+  const [installed] = await manager.listInstalled();
+  assert.equal(installed.id, 'sample-activity');
+  assert.equal(installed.banner, null);
+  assert.equal(await manager.banner('sample-activity'), '');
 });
 
 test('rejects unsupported per-Activity preferences without changing saved values', async () => {

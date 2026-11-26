@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 import { ActivityV2HostClient } from '../extension/core/activity-v2-host-client.js';
+import { createMirrorPublisher } from '../extension/discord/mirror.js';
 
 const source = (await readFile(new URL('../ChudPresence-Firefox/extension/discord/shutdown-cleanup.js', import.meta.url), 'utf8'))
   .replace(/^export /gm, '');
@@ -49,6 +50,54 @@ test('Firefox background suspension never arms credential-bearing document-exit 
   await harness.cleanup.disarmShutdownCleanup();
   assert.equal(observed, false);
   assert.equal(harness.lifecycle.size, 0);
+});
+
+test('the Firefox override keeps the shared cleanup API, including per-account keys, without holding credentials', async () => {
+  const chromium = await readFile(new URL('../extension/discord/shutdown-cleanup.js', import.meta.url), 'utf8');
+  const firefox = await readFile(new URL('../ChudPresence-Firefox/extension/discord/shutdown-cleanup.js', import.meta.url), 'utf8');
+  const exportsOf = text => [...text.matchAll(/^export (?:async )?(?:function|const|let|class) (\w+)/gm)].map(match => match[1]).sort();
+  assert.deepEqual(exportsOf(firefox), exportsOf(chromium));
+
+  const harness = cleanupHarness();
+  for (const key of [undefined, 'mirror:alt']) {
+    const armed = await harness.cleanup.armShutdownCleanup('private-access', 'private-session', key);
+    assert.deepEqual({ ...armed }, { armed: false, deferred: false, reason: 'unsupported' });
+    await harness.cleanup.disarmShutdownCleanup(key);
+  }
+  assert.equal(harness.frames.length, 0);
+  assert.equal(harness.lifecycle.size, 0);
+});
+
+test('Firefox mirrored accounts publish normally and report no browser-close request', async () => {
+  const harness = cleanupHarness();
+  const local = {};
+  const requests = [];
+  const mirror = createMirrorPublisher({
+    async request(path, options, retry, accountId) {
+      requests.push([path, accountId]);
+      return path.endsWith('/delete') ? null : { token: `${accountId}-session` };
+    },
+    storage: {
+      get: async key => ({ [key]: local[key] }),
+      set: async values => { Object.assign(local, values); },
+      remove: async key => { delete local[key]; },
+    },
+    targets: () => ['alt'],
+    hasAccount: () => true,
+    applicationId: () => '123456789012345678',
+    getAccessToken: async () => 'private-access',
+    armShutdownCleanup: harness.cleanup.armShutdownCleanup,
+    disarmShutdownCleanup: harness.cleanup.disarmShutdownCleanup,
+  });
+  await mirror.setEnabled(true);
+  await mirror.publish({ name: 'YouTube', type: 'watching', details: 'A video' }, '123456789012345678');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(mirror.status().accounts.map(account => ({ ...account })), [{ id: 'alt', state: 'active', message: '', backup: false }]);
+  // A closing tab, or a page about to unload as Firefox quits, clears mirrored
+  // accounts through the same closing deletion as the active account.
+  await mirror.publish(null, '', { closing: true });
+  assert.deepEqual(requests.map(([path, id]) => `${path}:${id}`), ['/users/@me/headless-sessions:alt', '/users/@me/headless-sessions/delete:alt']);
+  assert.equal(harness.frames.length, 0);
 });
 
 test('Firefox V2 Activities share one trusted host frame without accessing offscreen APIs or Discord credentials', async () => {

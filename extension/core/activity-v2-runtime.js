@@ -1,3 +1,5 @@
+import { DOCUMENT_UNLOAD_HOLD_MS } from '../platform/browser-api.js';
+
 // Only this trusted bootstrap runs in USER_SCRIPT. Package JavaScript is passed
 // to a dedicated extension worker; it never enters the website's JS world.
 export function runActivityV2(config) {
@@ -30,11 +32,24 @@ export function runActivityV2(config) {
   let reconnectAttempts = 0;
   let sequence = 0;
   let navigation = null;
+  let leavingAt = -Infinity;
   const onNavigate = (event) => {
     const url = event.destination?.url;
+    if (config.unloadHoldMs > 0 && event.destination?.sameDocument === false) leavingAt = performance.now();
     navigation = config.navigationGraceMs > 0 && !event.defaultPrevented &&
       event.destination?.sameDocument === false && typeof url === 'string' && url.length <= 8192 && allowed(url)
       ? { url, signal: event.signal } : null;
+  };
+  // Firefox only (unloadHoldMs is zero elsewhere). Once Firefox starts to quit
+  // it drops the extension's requests, so pagehide is too late to clear Discord.
+  // beforeunload is early enough, provided it stays open until the message has
+  // reached the background: hence the short synchronous wait. A navigation the
+  // page announced leaves the browser open and is left to pagehide.
+  const onBeforeUnload = (event) => {
+    if (event?.isTrusted !== true || ended || performance.now() - leavingAt < 2000) return;
+    void send('presence.unloading').catch(() => {});
+    const until = performance.now() + config.unloadHoldMs;
+    while (performance.now() < until) { /* Keep the unload check open. */ }
   };
   const onNavigationError = () => { navigation = null; };
   // Jellyfin and other SPAs bubble untrusted pagehide/pageshow view events to
@@ -77,6 +92,7 @@ export function runActivityV2(config) {
     window.navigation?.removeEventListener('navigate', onNavigate);
     window.navigation?.removeEventListener('navigateerror', onNavigationError);
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('beforeunload', onBeforeUnload);
     try { port?.disconnect(); } catch { /* Extension was reloaded. */ }
     if (globalThis.__chudpresenceActivityGeneration === config.capability) {
       // A tabs.onUpdated injection can race a navigation's pagehide while
@@ -146,6 +162,7 @@ export function runActivityV2(config) {
   // Custom SPA view events must neither retire the document nor consume this
   // listener before the browser sends its native Window pagehide.
   window.addEventListener('pagehide', onPageHide);
+  if (config.unloadHoldMs > 0) window.addEventListener('beforeunload', onBeforeUnload);
   window.navigation?.addEventListener('navigate', onNavigate);
   window.navigation?.addEventListener('navigateerror', onNavigationError);
   connect();
@@ -179,13 +196,14 @@ export function runActivityV2(config) {
   if (!ended) timer = setInterval(() => { void tick(); }, 2000);
 }
 
-export function activityV2ScriptDefinition(record) {
+export function activityV2ScriptDefinition(record, { unloadHoldMs = DOCUMENT_UNLOAD_HOLD_MS } = {}) {
   const metadata = record.metadata;
   const config = {
     id: metadata.id, version: metadata.version, capability: record.capability,
     matches: metadata.matches, excludeMatches: metadata.excludeMatches || [],
     frames: metadata.frames || 'top', pageAccess: metadata.pageAccess,
     navigationGraceMs: metadata.presence?.navigationGraceMs || 0,
+    unloadHoldMs,
   };
   return {
     id: `chudpresence-activity-${metadata.id}`,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   collectActivityV2Snapshot,
+  gateActivityV2Snapshot,
   validateActivityV2PageAccess,
   validateActivityV2Selector,
 } from '../extension/core/activity-v2-page.js';
@@ -474,4 +475,128 @@ test('scoped work prioritizes the largest player without changing media array or
   assert.equal(result[1].visibleArea, 200000);
   assert.equal(result[1].scopes.card.reads.title, 'Reel caption');
   assert.deepEqual(result[1].scopes.card.rejected, []);
+});
+
+test('the page title is undeclared by default and accepts only true or a named setting gate', () => {
+  assert.equal(Object.hasOwn(validateActivityV2PageAccess({ url: true }), 'title'), false);
+  assert.equal(Object.hasOwn(validateActivityV2PageAccess({ title: false }), 'title'), false);
+  assert.equal(validateActivityV2PageAccess({ title: true }).title, true);
+  assert.deepEqual(validateActivityV2PageAccess({ title: { setting: 'shareTitle' } }).title, { setting: 'shareTitle' });
+  for (const title of [
+    'true', 1, null, [], {}, { setting: '' }, { setting: 'Share' }, { setting: 7 }, { setting: 'a b' },
+    { setting: 'shareTitle', always: true }, { setting: `a${'b'.repeat(64)}` },
+  ]) assert.throws(() => validateActivityV2PageAccess({ title }), /pageAccess/, JSON.stringify(title));
+  const accessor = Object.defineProperty({}, 'setting', { enumerable: true, get() { throw new Error('must not execute'); } });
+  assert.throws(() => validateActivityV2PageAccess({ title: accessor }), /accessors/);
+});
+
+test('the page title is read only when declared, from the top document, as one bounded sanitized line', () => {
+  const topDocument = (title) => {
+    const document = documentFixture();
+    document.title = title;
+    document.defaultView.top = document.defaultView;
+    return document;
+  };
+  const read = (title, access = { title: true }) => collectActivityV2Snapshot(access, topDocument(title)).page;
+  assert.deepEqual(read('Current Time in Tokyo - Example'), { title: 'Current Time in Tokyo - Example' });
+  assert.deepEqual(read('Current Time in Tokyo', { title: { setting: 'shareTitle' } }), { title: 'Current Time in Tokyo' });
+  assert.deepEqual(read('  Two\n\tlines\u0000 here \u007f '), { title: 'Two lines here' });
+  // Undeclared: neither url nor any other declaration discloses the title.
+  assert.equal(Object.hasOwn(read('Private', { url: true, queryParameters: ['q'], media: true }), 'title'), false);
+  assert.equal(Object.hasOwn(read('Private', {}), 'title'), false);
+  // Empty and non-string titles are omitted rather than reported as empty strings.
+  for (const title of ['', '   ', undefined, null, 7, { toString() { return 'object'; } }]) {
+    assert.equal(Object.hasOwn(read(title), 'title'), false);
+  }
+  assert.equal(read('x'.repeat(5000)).title.length, 512);
+  const secret = read('token=SECRETVALUE Bearer abcdefghijklmnop https://example.com/a?key=SECRET#frag').title;
+  assert.doesNotMatch(secret, /SECRET|abcdefghijklmnop|frag/);
+  // A framed document, or one whose window cannot be confirmed as the top one, has no title.
+  const framed = topDocument('Framed');
+  framed.defaultView.top = {};
+  assert.equal(Object.hasOwn(collectActivityV2Snapshot({ title: true }, framed).page, 'title'), false);
+  const unknown = documentFixture();
+  unknown.title = 'Unknown';
+  assert.equal(Object.hasOwn(collectActivityV2Snapshot({ title: true }, unknown).page, 'title'), false);
+  const throwing = topDocument('x');
+  Object.defineProperty(throwing, 'title', { get() { throw new Error('blocked'); } });
+  assert.deepEqual(collectActivityV2Snapshot({ title: true }, throwing).page, {});
+});
+
+test('the host gate withholds a title unless it is declared and its setting is on', () => {
+  const snapshot = () => ({ page: { origin: 'https://example.com', title: 'Private chat' }, reads: { a: 1 }, media: [] });
+  const gated = { title: { setting: 'shareTitle' } };
+  const released = gateActivityV2Snapshot(gated, { shareTitle: true }, snapshot());
+  assert.deepEqual(released, snapshot());
+  assert.deepEqual(gateActivityV2Snapshot({ title: true }, {}, snapshot()), snapshot());
+  const withheld = { page: { origin: 'https://example.com' }, reads: { a: 1 }, media: [] };
+  for (const [access, settings] of [
+    [gated, { shareTitle: false }], [gated, {}], [gated, undefined], [gated, null], [gated, 'shareTitle'],
+    [gated, { shareTitle: 'true' }], [gated, { shareTitle: 1 }], [gated, { otherSetting: true }],
+    [gated, Object.create({ shareTitle: true })],
+    [{ title: { setting: 'constructor' } }, {}], [{ title: { setting: 'toString' } }, {}],
+    [{}, { shareTitle: true }], [undefined, { shareTitle: true }], [{ title: false }, { shareTitle: true }],
+    [{ title: {} }, { shareTitle: true }], [{ title: 'shareTitle' }, { shareTitle: true }],
+  ]) {
+    const input = snapshot();
+    assert.deepEqual(gateActivityV2Snapshot(access, settings, input), withheld, JSON.stringify([access, settings]));
+    assert.equal(input.page.title, 'Private chat', 'the gate must not mutate its input');
+  }
+  // A released title must still be a bounded string.
+  for (const title of [7, null, { text: 'x' }, ['x'], 'x'.repeat(513)]) {
+    const forged = { page: { title }, reads: {}, media: [] };
+    assert.deepEqual(gateActivityV2Snapshot({ title: true }, {}, forged), { page: {}, reads: {}, media: [] });
+  }
+  // Snapshots without a title, and malformed snapshots, pass through for the host's own checks.
+  const plain = { page: { origin: 'https://example.com' }, reads: {}, media: [] };
+  assert.equal(gateActivityV2Snapshot(gated, {}, plain), plain);
+  for (const malformed of [undefined, null, 'text', {}, { page: null }, { page: ['title'] }]) {
+    assert.equal(gateActivityV2Snapshot(gated, { shareTitle: true }, malformed), malformed);
+  }
+});
+
+test('a page-wide flag on html or body hides the page only for purpose names or a whole secret name', () => {
+  const readUnder = (rootTag, attributes) => {
+    const target = element('span', {}, ['Public label']);
+    const root = element(rootTag, attributes, [element('main', {}, [target])]);
+    if (rootTag === 'body') element('html', {}, [root]);
+    return collectActivityV2Snapshot({ selectors: { value: capture('span') } }, documentFixture({ span: [target] })).reads.value;
+  };
+  for (const rootTag of ['body', 'html']) {
+    // Design-token and banner flags are page-wide switches, not secret containers.
+    for (const attributes of [
+      { class: 'dark-theme enable-lm-mobile-tokens enable-lm-spacing-tokens' }, { class: 'cookie-consent-open' },
+      { class: 'has-cookie-banner theme_tokens' }, { id: 'app-design-tokens' }, { class: 'enableSpacingTokens' },
+      { class: 'csrf-ready nonce-applied' }, { class: 'no-secrets-here' },
+    ]) assert.equal(readUnder(rootTag, attributes), 'Public label', `${rootTag} ${JSON.stringify(attributes)}`);
+    // A page's purpose still hides everything, in any position within a name.
+    for (const attributes of [
+      { class: 'login' }, { class: 'page-login dark' }, { class: 'checkout-page' }, { id: 'payment' },
+      { class: 'sessions new' }, { class: 'devise-sessions' }, { class: 'theme sign-in' }, { class: 'account-password-reset' },
+      { class: 'billing' }, { class: 'otp-challenge' }, { class: 'two-factor auth' },
+    ]) assert.equal(readUnder(rootTag, attributes), null, `${rootTag} ${JSON.stringify(attributes)}`);
+    // A secret-value name that is the entire name still marks the page.
+    for (const attributes of [
+      { class: 'tokens' }, { class: 'dark tokens index' }, { id: 'secrets' }, { class: 'TOKEN' },
+      { class: 'api-key' }, { class: 'cookie' }, { class: 'jwt' },
+    ]) assert.equal(readUnder(rootTag, attributes), null, `${rootTag} ${JSON.stringify(attributes)}`);
+    // Editable roots stay unreadable whatever they are called.
+    assert.equal(readUnder(rootTag, { contenteditable: 'true' }), null);
+    assert.equal(readUnder(rootTag, { role: 'textbox' }), null);
+  }
+});
+
+test('the html and body rule does not loosen containers below the document root', () => {
+  for (const attributes of [
+    { class: 'enable-lm-spacing-tokens' }, { class: 'cookie-consent-open' }, { class: 'api-tokens' },
+    { id: 'accessToken' }, { class: 'csrf-ready' }, { class: 'tokens' }, { class: 'login' },
+  ]) {
+    const target = element('span', {}, ['PRIVATE']);
+    const body = element('body', { class: 'enable-lm-spacing-tokens' }, [element('div', attributes, [target])]);
+    element('html', {}, [body]);
+    const snapshot = collectActivityV2Snapshot({ selectors: { value: capture('span'), page: capture('body') } },
+      documentFixture({ span: [target], body: [body] }));
+    assert.equal(snapshot.reads.value, null, JSON.stringify(attributes));
+    assert.equal(snapshot.reads.page, '', JSON.stringify(attributes));
+  }
 });

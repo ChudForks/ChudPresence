@@ -2,6 +2,10 @@ const DOCUMENT_PATH = 'discord-cleanup.html';
 const DOCUMENT_URL = globalThis.chrome?.runtime?.getURL(DOCUMENT_PATH) || '';
 const PORT_NAME = 'discord-shutdown-cleanup';
 const RESPONSE_TIMEOUT_MS = 3_000;
+// The active account's request. Each other account uses its own key, so its
+// request is armed, replaced, and disarmed without touching the active one.
+const ACTIVE_KEY = 'active';
+const MAX_KEY_LENGTH = 128;
 
 let cleanupPort = null;
 let documentOperation = Promise.resolve();
@@ -17,6 +21,15 @@ function serializeDocumentOperation(operation) {
   return result;
 }
 
+function cleanupKey(key) {
+  if (key === undefined) return ACTIVE_KEY;
+  if (typeof key !== 'string' || !key || key.length > MAX_KEY_LENGTH) {
+    throw new TypeError('Discord cleanup key must be a bounded string.');
+  }
+  return key;
+}
+
+/** Observe the active account's document-exit deletions. */
 export function onShutdownCleanup(listener) {
   cleanupObservers.add(listener);
 }
@@ -38,6 +51,9 @@ globalThis.chrome?.runtime?.onConnect?.addListener((port) => {
 
   port.onMessage.addListener((message) => {
     if (message?.type === 'CLEANUP_EVENT' && ['started', 'confirmed', 'failed'].includes(message.state)) {
+      // Diagnostics describe the active account; other accounts' deletions
+      // are not recorded.
+      if ((message.key ?? ACTIVE_KEY) !== ACTIVE_KEY) return;
       const httpStatus = Number.isInteger(message.httpStatus) && message.httpStatus >= 100 && message.httpStatus <= 599
         ? message.httpStatus : null;
       for (const observer of cleanupObservers) observer({ state: message.state, httpStatus });
@@ -66,15 +82,17 @@ async function hasCleanupDocument() {
   return contexts.length > 0;
 }
 
-export function ensureCleanupDocument() {
-  return serializeDocumentOperation(async () => {
-    if (await hasCleanupDocument()) return;
-    await chrome.offscreen.createDocument({
-      url: DOCUMENT_PATH,
-      reasons: ['BLOBS', 'WORKERS'],
-      justification: 'Keep deferred Discord cleanup with a Blob request body and run isolated Activity sandbox workers.',
-    });
+async function createCleanupDocument() {
+  if (await hasCleanupDocument()) return;
+  await chrome.offscreen.createDocument({
+    url: DOCUMENT_PATH,
+    reasons: ['BLOBS', 'WORKERS'],
+    justification: 'Keep deferred Discord cleanup with a Blob request body and run isolated Activity sandbox workers.',
   });
+}
+
+export function ensureCleanupDocument() {
+  return serializeDocumentOperation(createCleanupDocument);
 }
 
 export async function acquireActivitySandboxDocument(key) {
@@ -106,8 +124,7 @@ function waitForCleanupPort() {
   });
 }
 
-async function sendCommand(command) {
-  await ensureCleanupDocument();
+async function postCommand(command) {
   const port = await waitForCleanupPort();
   const requestId = nextRequestId++;
   return new Promise((resolve, reject) => {
@@ -126,8 +143,26 @@ async function sendCommand(command) {
   });
 }
 
-export async function armShutdownCleanup(accessToken, sessionToken) {
-  const result = await sendCommand({ type: 'ARM', accessToken, sessionToken });
+async function sendCommand(command) {
+  await ensureCleanupDocument();
+  return postCommand(command);
+}
+
+/**
+ * Arm one deletion request in the offscreen document, replacing only the
+ * request armed under the same key. Without a key it is the active account's.
+ */
+export async function armShutdownCleanup(accessToken, sessionToken, key = ACTIVE_KEY) {
+  const command = { type: 'ARM', key: cleanupKey(key), accessToken, sessionToken };
+  let result = await sendCommand(command);
+  if (result.closing) {
+    // Another disarm sealed the idle document to close it. Arm in a fresh one
+    // once that close finishes; no close can run while this is queued.
+    result = await serializeDocumentOperation(async () => {
+      await createCleanupDocument();
+      return postCommand({ ...command, unseal: true });
+    });
+  }
   // The document also owns a pagehide/keepalive fallback. Closing it when
   // fetchLater is unsupported would send cleanup while presence is active.
   return {
@@ -138,16 +173,33 @@ export async function armShutdownCleanup(accessToken, sessionToken) {
   };
 }
 
-export async function disarmShutdownCleanup() {
-  if (!await hasCleanupDocument()) return;
-  try {
-    await sendCommand({ type: 'DISARM' });
-  } finally {
-    await serializeDocumentOperation(async () => {
-      if (activitySandboxLeases.size || !await hasCleanupDocument()) return;
-      // Acquisition marks a lease before entering this queue. Check again
-      // after getContexts so no live worker is closed while that read awaits.
-      if (!activitySandboxLeases.size) await chrome.offscreen.closeDocument();
-    });
+// Closing the document sends every request still armed in it, so it closes
+// only when the page itself confirms that none is.
+async function closeIdleDocument() {
+  if (activitySandboxLeases.size || !await hasCleanupDocument()) return;
+  const { sealed } = await postCommand({ type: 'SEAL' });
+  if (!sealed) return;
+  // Acquisition marks a lease before entering this queue. Check again after
+  // sealing so no live worker is closed while that round trip awaits.
+  if (activitySandboxLeases.size) {
+    await postCommand({ type: 'UNSEAL' });
+    return;
   }
+  const port = cleanupPort;
+  await chrome.offscreen.closeDocument();
+  // A replacement document must not be mistaken for this closed one.
+  if (cleanupPort === port) {
+    cleanupPort = null;
+    rejectPendingResponses('Discord cleanup document closed.');
+  }
+}
+
+/** Disarm the request under this key (the active account's by default). */
+export async function disarmShutdownCleanup(key = ACTIVE_KEY) {
+  const target = cleanupKey(key);
+  if (!await hasCleanupDocument()) return;
+  const result = await sendCommand({ type: 'DISARM', key: target });
+  // Other accounts' requests keep the document open.
+  if (result.remaining > 0) return;
+  await serializeDocumentOperation(closeIdleDocument);
 }

@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS } from '../extension/core/settings.js';
 import { DEFAULT_ACTIVITY_PRIORITY_RULES, normalizeActivityPriorityRules } from '../extension/core/activity-priority.js';
 import { createPopupPriorityEditor } from '../extension/popup-priority.js';
 import { createPopupLink } from '../extension/popup-link.js';
-import { renderActivitySites } from '../extension/activity-sites-ui.js';
+import * as activitySettingsUi from '../extension/activity-settings-ui.js';
 
 class FakeClassList {
   constructor(element) { this.element = element; }
@@ -49,6 +49,7 @@ class FakeElement {
 
   set src(value) { this._src = String(value); this.attributes.set('src', this._src); }
   get src() { return this._src; }
+  get options() { return this.children.filter((child) => typeof child !== 'string' && child.tagName === 'OPTION'); }
   set textContent(value) { this.replaceChildren(String(value ?? '')); }
   get textContent() { return this._text + this.children.map((child) => typeof child === 'string' ? child : child.textContent).join(''); }
   set innerHTML(value) { this.textContent = value; }
@@ -155,31 +156,13 @@ function makeSettingsCard() {
   summary.append(iconWrap, copy, masterWrap);
 
   const options = new FakeElement('div', { className: 'service-options' });
-  const controls = {};
-  for (const [setting, tag] of [['paused', 'input'], ['status', 'select'], ['artwork', 'input'], ['timestamps', 'input'], ['buttons', 'input']]) {
-    const row = new FakeElement('label', { className: 'compact-row' });
-    const labelCopy = new FakeElement('span');
-    const label = new FakeElement('strong');
-    label.textContent = setting === 'status' ? 'Status text' : setting;
-    labelCopy.append(label);
-    const controlWrap = new FakeElement('span', { className: 'toggle compact' });
-    const control = new FakeElement(tag);
-    if (tag === 'input') control.type = 'checkbox';
-    control.dataset.setting = setting;
-    controlWrap.append(control);
-    row.append(labelCopy, controlWrap);
-    options.append(row);
-    controls[`[data-setting="${setting}"]`] = control;
-    controls[`row-${setting}`] = row;
-  }
   card.append(summary, options);
   card.parts = {
     '.service-summary-icon img': icon,
     '.setting-copy strong': name,
     '.setting-copy small': description,
     '.service-master input': master,
-    ...Object.fromEntries(Object.entries(controls).filter(([key]) => key.startsWith('[data-setting='))),
-    '.compact-row': controls['row-paused'],
+    '.service-options': options,
     summary,
   };
   return card;
@@ -334,6 +317,17 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
           else Object.assign(activity.preferences, message.preferences);
           return { ok: true, result: { id: message.id, ...(message.preferences ? { preferences: activity.preferences } : { enabled: activity.enabled }) } };
         }
+        if (message.type === 'ACTIVITY_SET_SETTING') {
+          if (rejection?.type === message.type) {
+            const currentRejection = rejection;
+            rejection = null;
+            return { ok: false, error: currentRejection.error || 'Setting rejected.' };
+          }
+          const activity = installed.find((entry) => entry.id === message.id);
+          if (!activity) return { ok: false, error: `Activity ${message.id} is not installed.` };
+          activity.settingValues = { ...activity.settingValues, [message.settingId]: message.value };
+          return { ok: true, result: { id: message.id, settingId: message.settingId, value: message.value, settings: activity.settingValues } };
+        }
         return { ok: false, error: `Unexpected message: ${message.type}` };
       },
     },
@@ -359,15 +353,14 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
     __activitySettings: activitySettingsModule,
     createPopupPriorityEditor,
     createPopupLink,
-    renderActivitySites,
+    ...activitySettingsUi,
   });
   const executableSource = source
-    .replace("import { renderActivitySites } from './activity-sites-ui.js';", '')
+    .replace(/^import \{[^}]+\} from '\.\/activity-settings-ui\.js';\r?\n/m, '')
     .replace("import { createPopupLink } from './popup-link.js';", '')
     .replace("import { createPopupPriorityEditor } from './popup-priority.js';", '')
     .replace(/^import \{[^}]+\} from '\.\/platform\/browser-api.js';\r?\n/gm, '')
-    .replace("import { DEFAULT_SETTINGS, normalizeSettings } from './core/settings.js';", 'const { DEFAULT_SETTINGS, normalizeSettings } = __settings;')
-    .replace("import { DEFAULT_ACTIVITY_PREFERENCES } from './core/activity-settings.js';", 'const { DEFAULT_ACTIVITY_PREFERENCES } = __activitySettings;');
+    .replace("import { DEFAULT_SETTINGS, normalizeSettings } from './core/settings.js';", 'const { DEFAULT_SETTINGS, normalizeSettings } = __settings;');
   vm.runInContext(`${executableSource}\nglobalThis.__popupTest = { refresh, refreshInstalledActivities, showActivitySettings, renderDashboard };`, context);
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
@@ -410,6 +403,44 @@ test('Link popup distinguishes idle, startup safety, and actual fallback while k
   popup.dashboard.delivery.link.recovery = 'connection-lost';
   popup.context.__popupTest.renderDashboard(popup.dashboard);
   assert.equal(label.textContent, 'Resuming presence in 35s');
+});
+
+test('Link service cards sync the supported settings and keep the rest local instead of pausing', async () => {
+  const { document, elements } = createPopupDocument(await popupHtmlPromise);
+  const link = createPopupLink({ document, api: { runtime: { sendMessage: async () => ({ ok: true, result: {} }) } } });
+  const all = ['display', 'enabled', 'showWhilePaused', 'artwork', 'playbackProgress', 'actionButtons'];
+  const supported = all.filter(field => field !== 'artwork');
+  const peers = [{ deviceId: 'browser', name: 'My browser', display: 'creator', enabled: true, showWhilePaused: true, playbackProgress: true, actionButtons: true },
+    { deviceId: 'phone', name: 'My phone', display: 'title', enabled: true, showWhilePaused: false, playbackProgress: true, actionButtons: false }];
+  const base = { id: 'youtube', name: 'YouTube', shared: true, syncEnabled: true, syncRequested: true, syncActive: true, syncVersion: 4,
+    displayChoices: ['app', 'creator', 'title'], supportedFields: supported, syncFields: supported, selectedFields: all, participants: peers };
+  const card = service => {
+    link.render({ paired: true, connected: true, deviceId: 'browser', deviceName: 'My browser', selectiveSettings: true, services: [service] });
+    const [section] = elements.get('link-services').children;
+    return { badge: section.querySelector('.link-service-state').textContent, help: section.querySelector('.link-help').textContent,
+      checked: section.querySelectorAll('input').filter(input => input.checked).map(input => input.value),
+      buttons: section.querySelectorAll('button').map(button => button.textContent) };
+  };
+
+  const partial = card(base);
+  assert.equal(partial.badge, 'Sync on');
+  assert.equal(partial.help, 'Syncing: Discord bar display, Service enabled, Show while paused, Playback progress, Action buttons. Kept local (not on every device): Artwork.');
+  assert.deepEqual(partial.checked, supported, 'editing starts from the remembered selection that every device supports');
+  assert.deepEqual(partial.buttons, ['Save sync settings', 'Disable sync']);
+
+  const waiting = card({ ...base, shared: false, syncEnabled: false, syncActive: false, supportedFields: all, syncFields: all, participants: [peers[0]] });
+  assert.equal(waiting.badge, 'Waiting');
+  assert.equal(waiting.help, 'Waiting for a paired phone with this service. Until then, settings stay on this browser.');
+  assert.deepEqual(waiting.buttons, ['Disable sync']);
+
+  const none = card({ ...base, syncEnabled: false, syncActive: false, syncFields: [], selectedFields: ['artwork'] });
+  assert.equal(none.badge, 'Sync paused');
+  assert.match(none.help, /^None of the selected settings work on every device/);
+  assert.deepEqual(none.buttons, ['Save sync settings', 'Disable sync'], 'other supported settings can be chosen to resume');
+
+  const legacy = card({ ...base, selectedFields: undefined, syncEnabled: false, syncActive: false, syncFields: all });
+  assert.match(legacy.help, /^Sync is paused because a selected setting is not supported by every device/,
+    'an older Link that still pauses the whole service is described accurately');
 });
 
 test('popup priority lives in Settings; keyboard reordering saves immediately and survives reopening', async () => {
@@ -537,10 +568,10 @@ test('popup handles zero installed Activities and dynamically renders enabled an
   assert.ok(betaCard);
   assert.equal(alphaCard.querySelector('.setting-copy small').textContent, alpha.description);
   assert.equal(betaCard.querySelector('.setting-copy small').textContent, 'https://example.test/*');
-  assert.equal(alphaCard.querySelector('[data-setting="paused"]').checked, false);
-  assert.equal(alphaCard.querySelector('[data-setting="artwork"]').checked, DEFAULT_ACTIVITY_PREFERENCES.showArtwork);
-  assert.equal(betaCard.querySelector('[data-setting="buttons"]').checked, false);
-  assert.equal(betaCard.querySelector('[data-setting="buttons"]').disabled, true);
+  assert.equal(alphaCard.querySelector('[data-activity-preference="showPaused"]').checked, false);
+  assert.equal(alphaCard.querySelector('[data-activity-preference="showArtwork"]').checked, DEFAULT_ACTIVITY_PREFERENCES.showArtwork);
+  assert.equal(betaCard.querySelector('[data-activity-preference="showButtons"]').checked, false);
+  assert.equal(betaCard.querySelector('[data-activity-preference="showButtons"]').disabled, false, 'settings stay editable while the Activity is off');
 
   await tiles[0].emit('click');
   const opened = activityCard(popup, alpha.id);
@@ -558,18 +589,18 @@ test('Activity preference, status, and enable changes use backend messages', asy
   };
   const popup = await createPopupHarness({ activities: [activity] });
   let card = activityCard(popup, activity.id);
-  let artwork = card.querySelector('[data-setting="artwork"]');
-  assert.equal(artwork.getAttribute('aria-label'), 'Show artwork for Generic Listening Service');
+  let artwork = card.querySelector('[data-activity-preference="showArtwork"]');
+  assert.equal(artwork.getAttribute('aria-label'), 'Show artwork');
   artwork.checked = false;
   await popup.form.emitChange(artwork);
   assert.deepEqual(popup.calls.find((message) => message.type === 'ACTIVITY_SET_PREFERENCES'), {
     type: 'ACTIVITY_SET_PREFERENCES', id: activity.id, preferences: { showArtwork: false },
   });
   card = activityCard(popup, activity.id);
-  assert.equal(card.querySelector('[data-setting="artwork"]').checked, false);
+  assert.equal(card.querySelector('[data-activity-preference="showArtwork"]').checked, false);
   assert.equal(popup.document.getElementById('save-status').textContent, 'Saved');
 
-  const status = card.querySelector('[data-setting="status"]');
+  const status = card.querySelector('[data-activity-preference="statusDisplay"]');
   assert.deepEqual(status.children.map((option) => [option.value, option.textContent]), [
     ['app', 'Activity name'], ['artist', 'Artist / creator'], ['track', 'Media title'],
   ]);
@@ -577,7 +608,7 @@ test('Activity preference, status, and enable changes use backend messages', asy
   await popup.form.emitChange(status);
   const statusMessage = popup.calls.filter((message) => message.type === 'ACTIVITY_SET_PREFERENCES').at(-1);
   assert.deepEqual(statusMessage.preferences, { statusDisplay: 'artist' });
-  assert.equal(activityCard(popup, activity.id).querySelector('[data-setting="status"]').value, 'artist');
+  assert.equal(activityCard(popup, activity.id).querySelector('[data-activity-preference="statusDisplay"]').value, 'artist');
 
   card = activityCard(popup, activity.id);
   const master = card.querySelector('.service-master input');
@@ -589,7 +620,7 @@ test('Activity preference, status, and enable changes use backend messages', asy
   card = activityCard(popup, activity.id);
   assert.equal(card.classList.contains('is-disabled'), true);
   assert.equal(card.querySelector('.service-master input').checked, false);
-  assert.equal(card.querySelector('[data-setting="status"]').disabled, true);
+  assert.equal(card.querySelector('[data-activity-preference="statusDisplay"]').disabled, false);
   assert.equal(popup.installed[0].preferences.showArtwork, false);
   assert.equal(popup.installed[0].preferences.statusDisplay, 'artist');
   assert.equal(popup.installed[0].preferences.showButtons, false);
@@ -609,25 +640,64 @@ test('Activity status labels customize only option text and retain saved values'
   };
   const fallback = { id: 'older-activity', name: 'Older Activity', enabled: true };
   const popup = await createPopupHarness({ activities: [activity, fallback] });
-  const options = activityCard(popup, activity.id).querySelector('[data-setting="status"]');
+  const options = activityCard(popup, activity.id).querySelector('[data-activity-preference="statusDisplay"]');
   assert.deepEqual(options.children.map((option) => [option.value, option.textContent]), [
     ['app', 'YouTube Music'], ['artist', 'Artist'], ['track', 'Song title'],
   ]);
   assert.equal(options.value, 'track');
-  const fallbackOptions = activityCard(popup, fallback.id).querySelector('[data-setting="status"]');
+  const fallbackOptions = activityCard(popup, fallback.id).querySelector('[data-activity-preference="statusDisplay"]');
   assert.deepEqual(fallbackOptions.children.map((option) => option.textContent),
     ['Activity name', 'Artist / creator', 'Media title']);
   fallback.settingsUi = { statusLabels: { artist: 'Presenter' } };
   popup.installed[1].settingsUi = fallback.settingsUi;
   await popup.context.__popupTest.refreshInstalledActivities();
-  const partialOptions = activityCard(popup, fallback.id).querySelector('[data-setting="status"]');
+  const partialOptions = activityCard(popup, fallback.id).querySelector('[data-activity-preference="statusDisplay"]');
   assert.deepEqual(partialOptions.children.map((option) => option.textContent),
     ['Activity name', 'Presenter', 'Media title']);
   options.value = 'artist';
   await popup.form.emitChange(options);
   assert.deepEqual(popup.calls.filter((call) => call.type === 'ACTIVITY_SET_PREFERENCES').at(-1).preferences,
     { statusDisplay: 'artist' });
-  assert.equal(activityCard(popup, activity.id).querySelector('[data-setting="status"]').value, 'artist');
+  assert.equal(activityCard(popup, activity.id).querySelector('[data-activity-preference="statusDisplay"]').value, 'artist');
+});
+
+test('an Activity’s own settings share its popup card and save through the worker, even while it is off', async () => {
+  const activity = {
+    id: 'example-video-service', name: 'Example Video', enabled: false,
+    settings: [
+      { id: 'displayOrder', type: 'select', label: 'Display order', default: 'series',
+        options: [{ label: 'Series first', value: 'series' }, { label: 'Episode first', value: 'episode' }] },
+      { id: 'privacyMode', type: 'boolean', label: 'Privacy mode', default: false },
+    ],
+    settingValues: { displayOrder: 'episode' },
+  };
+  const popup = await createPopupHarness({ activities: [activity],
+    rejectNext: { type: 'ACTIVITY_SET_SETTING', error: 'Setting rejected.' } });
+  let card = activityCard(popup, activity.id);
+  assert.deepEqual(card.querySelectorAll('legend').map((legend) => legend.textContent), ['Discord presence', 'Example Video options']);
+  const order = card.querySelector('[data-activity-setting="displayOrder"]');
+  assert.deepEqual(order.children.map((option) => [option.value, option.textContent]),
+    [['series', 'Series first'], ['episode', 'Episode first']]);
+  assert.equal(order.value, 'episode');
+  assert.equal(order.disabled, false);
+
+  const rejected = card.querySelector('[data-activity-setting="privacyMode"]');
+  rejected.checked = true;
+  await popup.form.emitChange(rejected);
+  card = activityCard(popup, activity.id);
+  assert.equal(card.querySelector('[data-activity-setting="privacyMode"]').checked, false);
+  assert.equal(popup.document.getElementById('save-status').textContent, 'Setting rejected.');
+
+  const privacy = card.querySelector('[data-activity-setting="privacyMode"]');
+  privacy.checked = true;
+  await popup.form.emitChange(privacy);
+  assert.deepEqual(popup.calls.filter((message) => message.type === 'ACTIVITY_SET_SETTING').at(-1), {
+    type: 'ACTIVITY_SET_SETTING', id: activity.id, settingId: 'privacyMode', value: true,
+  });
+  assert.equal(popup.installed[0].settingValues.privacyMode, true);
+  assert.equal(activityCard(popup, activity.id).querySelector('[data-activity-setting="privacyMode"]').checked, true);
+  assert.equal(popup.document.getElementById('save-status').textContent, 'Saved');
+  assert.equal(popup.calls.some((message) => message.type === 'ACTIVITY_SET_PREFERENCES'), false);
 });
 
 test('popup exposes browser-close fallback and a failed Discord cleanup outcome', async () => {
@@ -718,6 +788,123 @@ test('YouTube Music shows a pause badge on album art only while paused', async (
   assert.equal(other.document.getElementById('service-mark').hidden, false);
 });
 
+test('music shows its album beneath the artist and uses the music stage layout', async () => {
+  const activity = { id: 'youtube-music', name: 'YouTube Music', enabled: true, icon: 'icons/icon32.png' };
+  const song = (media) => ({
+    activityId: activity.id, activityName: activity.name, kind: 'song', media,
+    playback: { state: 'playing', position: 10, duration: 180 },
+    artwork: { large: 'https://example.com/cover.png' },
+  });
+  const popup = await createPopupHarness({
+    activities: [activity],
+    state: {
+      track: song({ title: 'Signs Of Love', artist: 'Shihoko Hirata', album: 'Persona 4 Original Soundtrack' }),
+      finalPresenceIntent: { type: 'listening', details: 'Signs Of Love', state: 'Shihoko Hirata' },
+    },
+  });
+  const album = popup.document.getElementById('album');
+  const albumLine = popup.document.getElementById('album-line');
+  assert.equal(popup.document.getElementById('artist').textContent, 'Shihoko Hirata');
+  assert.equal(album.textContent, 'Persona 4 Original Soundtrack');
+  assert.equal(albumLine.hidden, false);
+  assert.equal(popup.document.getElementById('now').dataset.media, 'music');
+
+  // A single whose album repeats the title adds nothing, so the line stays hidden.
+  popup.dashboard.track = song({ title: 'Hope Springs Eternal', artist: 'Witness', album: 'Hope Springs Eternal' });
+  await popup.context.__popupTest.refresh();
+  assert.equal(album.textContent, '');
+  assert.equal(albumLine.hidden, true);
+
+  const video = await createPopupHarness({
+    activities: [{ id: 'youtube', name: 'YouTube', enabled: true }],
+    state: {
+      track: {
+        activityId: 'youtube', activityName: 'YouTube', kind: 'video',
+        media: { title: 'A Video', creator: 'A Channel', album: 'Not shown for video' },
+        playback: { state: 'playing' },
+      },
+      finalPresenceIntent: { type: 'watching', details: 'A Video' },
+    },
+  });
+  assert.equal(video.document.getElementById('album-line').hidden, true);
+  assert.equal(video.document.getElementById('now').dataset.media, 'other');
+});
+
+test('tall poster artwork gets the poster stage; covers stay square and thumbnails stay wide', async () => {
+  const activity = { id: 'anikoto', name: 'Anikoto', enabled: true, icon: 'icons/icon32.png' };
+  const popup = await createPopupHarness({
+    activities: [activity],
+    state: {
+      track: {
+        activityId: activity.id, activityName: activity.name, kind: 'episode',
+        media: { title: 'Episode 1', series: 'One Piece' },
+        playback: { state: 'playing', position: 166, duration: 1477 },
+        artwork: { large: 'https://example.com/poster.jpg' },
+      },
+      finalPresenceIntent: { type: 'watching', details: 'One Piece' },
+    },
+  });
+  const art = popup.document.getElementById('art');
+  const stage = popup.document.getElementById('now');
+  const loadArtwork = async (width, height) => {
+    Object.assign(art, { naturalWidth: width, naturalHeight: height });
+    await art.emit('load');
+    return stage.dataset.art;
+  };
+
+  assert.equal(await loadArtwork(500, 750), 'poster', 'a 2:3 TMDB poster');
+  await popup.context.__popupTest.refresh();
+  assert.equal(stage.dataset.art, 'poster', 'a refresh keeps the poster stage');
+  assert.equal(await loadArtwork(460, 650), 'poster', 'a typical anime cover');
+  assert.equal(await loadArtwork(600, 600), 'square', 'a square album cover');
+  assert.equal(await loadArtwork(540, 600), 'square', 'a nearly square cover is still cropped square');
+  assert.equal(await loadArtwork(1280, 720), 'wide', 'a video thumbnail');
+});
+
+test('a report without artwork previews the logo Discord shows; its own artwork still wins', async () => {
+  const activity = { id: 'prime-video', name: 'Prime Video', enabled: true, icon: 'icons/icon32.png' };
+  const logo = 'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities-V2/main/activities/prime-video/icon.png';
+  const browsing = {
+    activityId: activity.id, activityName: activity.name, kind: 'generic', focusPolicy: 'foreground',
+    media: { title: 'Browsing Prime Video' }, display: { details: 'Browsing Prime Video' },
+    playback: { state: 'playing', elapsed: true, position: 40 }, artwork: {},
+  };
+  const popup = await createPopupHarness({
+    activities: [activity],
+    state: { track: browsing, finalPresenceIntent: { type: 'playing', details: 'Browsing Prime Video', assets: { largeImage: logo, largeText: 'Prime Video' } } },
+  });
+  const art = popup.document.getElementById('art');
+  const stage = popup.document.getElementById('now');
+  assert.equal(art.getAttribute('src'), logo);
+  assert.equal(art.hidden, false);
+  assert.equal(popup.document.getElementById('art-fallback').hidden, true);
+  assert.equal(stage.dataset.art, 'square', 'the logo is laid out square before it loads');
+
+  // A logo that cannot load falls back to the placeholder and is not retried.
+  await art.emit('error');
+  assert.equal(popup.document.getElementById('art-fallback').hidden, false);
+  await popup.context.__popupTest.refresh();
+  assert.equal(art.hidden, true);
+  assert.equal(stage.dataset.art, 'missing');
+
+  const ownArt = await createPopupHarness({
+    activities: [activity],
+    state: {
+      track: { ...browsing, artwork: { large: 'https://example.com/show.jpg' } },
+      finalPresenceIntent: { type: 'playing', details: 'Viewing Carrie', assets: { largeImage: 'https://example.com/show.jpg' } },
+    },
+  });
+  assert.equal(ownArt.document.getElementById('art').getAttribute('src'), 'https://example.com/show.jpg');
+
+  const noLogo = await createPopupHarness({
+    activities: [activity],
+    state: { track: browsing, finalPresenceIntent: { type: 'playing', details: 'Browsing Prime Video', assets: null } },
+  });
+  assert.equal(noLogo.document.getElementById('art').hidden, true);
+  assert.equal(noLogo.document.getElementById('art-fallback').hidden, false);
+  assert.equal(noLogo.document.getElementById('now').dataset.art, 'missing');
+});
+
 test('rejected updates restore backend state and stale removed Activities disappear from the popup', async () => {
   const activity = {
     id: 'stale-while-popup-open', name: 'Stale Activity', enabled: true,
@@ -727,10 +914,10 @@ test('rejected updates restore backend state and stale removed Activities disapp
     activities: [activity],
     rejectNext: { type: 'ACTIVITY_SET_PREFERENCES', error: 'Activity rejected this setting.' },
   });
-  const input = activityCard(rejected, activity.id).querySelector('[data-setting="artwork"]');
+  const input = activityCard(rejected, activity.id).querySelector('[data-activity-preference="showArtwork"]');
   input.checked = false;
   await rejected.form.emitChange(input);
-  assert.equal(activityCard(rejected, activity.id).querySelector('[data-setting="artwork"]').checked, true);
+  assert.equal(activityCard(rejected, activity.id).querySelector('[data-activity-preference="showArtwork"]').checked, true);
   assert.equal(rejected.document.getElementById('save-status').textContent, 'Activity rejected this setting.');
 
   const removed = await createPopupHarness({
@@ -741,12 +928,262 @@ test('rejected updates restore backend state and stale removed Activities disapp
       removeActivity: true,
     },
   });
-  const staleControl = activityCard(removed, activity.id).querySelector('[data-setting="showPaused"]') ||
-    activityCard(removed, activity.id).querySelector('[data-setting="paused"]');
+  const staleControl = activityCard(removed, activity.id).querySelector('[data-activity-preference="showPaused"]');
   staleControl.checked = false;
   await removed.form.emitChange(staleControl);
   assert.equal(activityTiles(removed).length, 0);
   assert.equal(activityCard(removed, activity.id), null);
   assert.equal(removed.document.getElementById('activity-settings-section').hidden, true);
   assert.match(removed.document.getElementById('save-status').textContent, /not installed/);
+});
+
+function accountDelivery(activeId, ids = ['main', 'alt']) {
+  return {
+    authenticated: Boolean(activeId), available: Boolean(activeId), state: activeId ? 'active' : 'disconnected',
+    message: activeId ? `Sharing activity as ${activeId}.` : 'Choose a Discord account to start sharing your activity.',
+    activeAccountId: activeId, accounts: ids.map(id => ({ id, username: id, active: id === activeId })),
+  };
+}
+
+// Account rows are rebuilt from delivery state; clicks reach the list through delegation.
+function accountButtons(popup, listId) {
+  return popup.document.getElementById(listId).descendants().filter(element => element.tagName === 'BUTTON');
+}
+
+async function createAccountPopup(delivery, onAccountMessage = () => null, options = {}) {
+  const state = { delivery };
+  const popup = await createPopupHarness({ ...options, state, async respond(message) {
+    if (!['CONNECT_DISCORD', 'DISCONNECT_DISCORD', 'SWITCH_DISCORD_ACCOUNT', 'REMOVE_DISCORD_ACCOUNT'].includes(message.type)) return undefined;
+    const result = await onAccountMessage(message, popup);
+    if (result?.ok && result.delivery) popup.dashboard.delivery = structuredClone(result.delivery);
+    return result || { ok: true, delivery: popup.dashboard.delivery, setup: { authenticated: popup.dashboard.delivery.authenticated } };
+  } });
+  return popup;
+}
+
+test('the Discord card names the active account and switches to another saved one in two clicks', async () => {
+  const popup = await createAccountPopup(accountDelivery('main'), message =>
+    message.type === 'SWITCH_DISCORD_ACCOUNT' ? { ok: true, delivery: accountDelivery(message.accountId), setup: { authenticated: true } } : null);
+  const chip = popup.document.getElementById('discord-action');
+  const menu = popup.document.getElementById('discord-accounts');
+  assert.equal(chip.dataset.action, 'accounts');
+  assert.equal(chip.dataset.state, 'active');
+  assert.equal(chip.textContent, 'Mmain');
+  assert.match(chip.getAttribute('aria-label'), /Discord account: main/);
+  assert.equal(menu.hidden, true);
+  assert.equal(popup.document.getElementById('discord-status').textContent, 'Sharing as main');
+
+  await chip.emit('click');
+  assert.equal(menu.hidden, false);
+  assert.equal(chip.getAttribute('aria-expanded'), 'true');
+  const [current, alt] = accountButtons(popup, 'discord-account-list');
+  assert.equal(current.getAttribute('aria-current'), 'true');
+  assert.equal(current.dataset.accountSwitch, undefined);
+  assert.equal(alt.getAttribute('aria-label'), 'Switch to alt');
+
+  await popup.document.getElementById('discord-account-list').emit('click', { target: alt });
+  assert.deepEqual(popup.calls.filter(call => call.type === 'SWITCH_DISCORD_ACCOUNT'), [{ type: 'SWITCH_DISCORD_ACCOUNT', accountId: 'alt' }]);
+  assert.equal(menu.hidden, true);
+  assert.equal(chip.textContent, 'Aalt');
+  assert.equal(accountButtons(popup, 'discord-account-list')[1].getAttribute('aria-current'), 'true');
+  // The same refresh tick does not rebuild unchanged rows.
+  const rows = popup.document.getElementById('discord-account-list').children;
+  popup.context.__popupTest.renderDashboard(popup.dashboard);
+  assert.equal(popup.document.getElementById('discord-account-list').children[0], rows[0]);
+});
+
+test('Settings lists saved accounts to use, add, or remove', async () => {
+  const popup = await createAccountPopup(accountDelivery('main'), (message) => {
+    if (message.type === 'REMOVE_DISCORD_ACCOUNT') return { ok: true, delivery: accountDelivery('main', ['main']), setup: { authenticated: true } };
+    if (message.type === 'DISCONNECT_DISCORD') return { ok: true, delivery: accountDelivery('', []), setup: { authenticated: false } };
+    return null;
+  });
+  const settingsAction = popup.document.getElementById('settings-discord-action');
+  const list = popup.document.getElementById('settings-account-list');
+  assert.equal(list.hidden, false);
+  assert.equal(settingsAction.dataset.action, 'add');
+  assert.equal(settingsAction.textContent, 'Add account');
+  const rows = list.children;
+  assert.deepEqual(rows.map(row => row.dataset.accountId), ['main', 'alt']);
+  assert.match(rows[0].textContent, /mainActive account/);
+  const [removeMain, useAlt, removeAlt] = accountButtons(popup, 'settings-account-list');
+  assert.equal(removeMain.dataset.accountActive, 'true');
+  assert.equal(useAlt.textContent, 'Use');
+  assert.equal(useAlt.dataset.accountSwitch, 'alt');
+
+  await settingsAction.emit('click');
+  assert.equal(popup.calls.at(-2).type, 'CONNECT_DISCORD');
+
+  await list.emit('click', { target: removeAlt });
+  assert.deepEqual(popup.calls.find(call => call.type === 'REMOVE_DISCORD_ACCOUNT'), { type: 'REMOVE_DISCORD_ACCOUNT', accountId: 'alt' });
+  assert.deepEqual(list.children.map(row => row.dataset.accountId), ['main']);
+
+  // Removing the active account goes through Disconnect so its presence is cleared first.
+  await list.emit('click', { target: accountButtons(popup, 'settings-account-list')[0] });
+  assert.ok(popup.calls.some(call => call.type === 'DISCONNECT_DISCORD'));
+  assert.equal(popup.calls.some(call => call.type === 'REMOVE_DISCORD_ACCOUNT' && call.accountId === 'main'), false);
+  assert.equal(list.hidden, true);
+  assert.equal(popup.document.getElementById('discord-action').dataset.action, 'connect');
+  assert.equal(popup.document.getElementById('discord-action').textContent, 'Connect');
+  assert.equal(settingsAction.textContent, 'Connect');
+});
+
+test('a failed switch keeps its error visible across refreshes until the next account action', async () => {
+  const popup = await createAccountPopup(accountDelivery('main'), message => message.type === 'SWITCH_DISCORD_ACCOUNT'
+    ? { ok: false, error: 'The Discord sign-in for alt expired. Add the account again.' } : null);
+  await popup.document.getElementById('discord-action').emit('click');
+  const alt = accountButtons(popup, 'discord-account-list')[1];
+  await popup.document.getElementById('discord-account-list').emit('click', { target: alt });
+  const notice = popup.document.getElementById('discord-notice');
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /sign-in for alt expired/);
+  assert.ok(notice.classList.contains('is-error'));
+  assert.equal(popup.document.getElementById('discord-accounts').hidden, false);
+  await popup.context.__popupTest.refresh();
+  assert.match(notice.textContent, /sign-in for alt expired/);
+  assert.match(popup.document.getElementById('settings-account-notice').textContent, /sign-in for alt expired/);
+  assert.equal(popup.document.getElementById('discord-action').textContent, 'Mmain');
+  // Closing the switcher dismisses the error.
+  await popup.document.getElementById('discord-action').emit('click');
+  assert.equal(notice.hidden, true);
+});
+
+test('saved accounts show their Discord profile pictures and fall back to initials', async () => {
+  const delivery = accountDelivery('main');
+  delivery.accounts[0].avatarUrl = 'https://cdn.discordapp.com/avatars/1/0123456789abcdef0123456789abcdef.png?size=64';
+  delivery.accounts[1].avatarUrl = 'https://example.com/tracker.png';
+  const popup = await createAccountPopup(delivery);
+  const chip = popup.document.getElementById('discord-action');
+  const chipAvatar = chip.children[0];
+  const image = chipAvatar.children[0];
+  assert.equal(image.tagName, 'IMG');
+  assert.equal(image.src, delivery.accounts[0].avatarUrl);
+  assert.equal(image.referrerPolicy, 'no-referrer');
+  assert.ok(chipAvatar.classList.contains('has-image'));
+  const settingsAvatar = popup.document.getElementById('settings-account-list').children[0].children[0];
+  assert.equal(settingsAvatar.children[0].src, delivery.accounts[0].avatarUrl);
+  // Only Discord avatar addresses are loaded.
+  const altAvatar = popup.document.getElementById('discord-account-list').children[1].children[0].children[0];
+  assert.equal(altAvatar.children.length, 0);
+  assert.equal(altAvatar.textContent, 'A');
+
+  // The once-a-second refresh keeps the loaded picture instead of reloading it.
+  await popup.context.__popupTest.refresh();
+  assert.equal(chip.children[0].children[0], image);
+
+  // A picture that fails to load leaves the initial and is not tried again.
+  await image.emit('error');
+  assert.equal(chipAvatar.children.length, 0);
+  assert.equal(chipAvatar.classList.contains('has-image'), false);
+  assert.equal(chipAvatar.textContent, 'M');
+  popup.dashboard.delivery.accounts[1].username = 'alt renamed';
+  await popup.context.__popupTest.refresh();
+  assert.notEqual(chip.children[0], chipAvatar);
+  assert.equal(chip.children[0].children.length, 0);
+});
+
+test('Settings offers experimental publishing to all accounts beside the saved accounts', async () => {
+  const delivery = { ...accountDelivery('main', ['main', 'alt', 'third']), mirror: { enabled: true, suspended: false, accounts: [
+    { id: 'alt', state: 'active', message: '' },
+    { id: 'third', state: 'error', message: 'Discord sign-in expired' },
+  ] } };
+  const popup = await createAccountPopup(delivery);
+  const row = popup.document.getElementById('publish-all-row');
+  assert.equal(row.hidden, false);
+  assert.match(popup.document.getElementById('publish-all-summary').textContent,
+    /^Also sharing on 1 other account\. If the browser closes, some may keep the last activity until Discord expires it\.$/);
+  const [main, alt, third] = popup.document.getElementById('settings-account-list').children.map(item => item.querySelector('small'));
+  assert.equal(main.textContent, 'Active account');
+  assert.equal(alt.textContent, 'Also sharing');
+  assert.ok(alt.classList.contains('is-mirrored'));
+  assert.equal(third.textContent, 'Couldn\'t share: Discord sign-in expired');
+  assert.ok(third.classList.contains('is-warning'));
+  assert.equal(popup.document.getElementById('hint').textContent, 'Sharing activity as main. Also on 1 other account.');
+
+  // The toggle saves through the ordinary settings form.
+  const toggle = popup.document.createElement('input');
+  toggle.type = 'checkbox';
+  toggle.name = 'publishToAllAccounts';
+  toggle.checked = true;
+  popup.form.append(toggle);
+  await popup.form.emitChange(toggle);
+  assert.equal(popup.storageWrites.at(-1).publishToAllAccounts, true);
+
+  // Settings is not polled: turning it off shows at once, before the worker reports back.
+  toggle.checked = false;
+  await popup.form.emitChange(toggle);
+  assert.equal(popup.storageWrites.at(-1).publishToAllAccounts, false);
+  assert.match(popup.document.getElementById('publish-all-summary').textContent, /every saved account, not just the active one/);
+  assert.equal(popup.document.getElementById('settings-account-list').children[1].querySelector('small').textContent, 'Saved');
+});
+
+test('the publish-to-all summary says honestly whether closing the browser clears the other accounts', async () => {
+  const mirror = backups => ({ enabled: true, suspended: false, accounts: backups.map((backup, index) => ({
+    id: ['alt', 'third'][index], state: 'active', message: '', backup,
+  })) });
+  const summary = async (delivery, options) => (await createAccountPopup(delivery, undefined, options))
+    .document.getElementById('publish-all-summary').textContent;
+  const three = accountDelivery('main', ['main', 'alt', 'third']);
+  assert.equal(await summary({ ...three, mirror: mirror([true, true]) }),
+    'Also sharing on 2 other accounts. Closing the browser clears them too, except after a crash.');
+  // Until every sharing account's browser-close request is armed, say so.
+  assert.equal(await summary({ ...three, mirror: mirror([true, false]) }),
+    'Also sharing on 2 other accounts. If the browser closes, some may keep the last activity until Discord expires it.');
+  assert.equal(await summary({ ...accountDelivery('main'), mirror: { enabled: true, accounts: [{ id: 'alt', state: 'idle' }] } }),
+    'Your other accounts share when there is activity. Closing the browser clears them too, except after a crash.');
+  // Firefox has no browser-close backup for any account.
+  assert.equal(await summary({ ...three, mirror: mirror([false, false]) }, { firefox: true }),
+    'Also sharing on 2 other accounts. Closing Firefox clears them too, unless it crashes or is forced to quit.');
+});
+
+test('the publish-to-all summary explains when it cannot share yet', async () => {
+  const link = { transport: 'local', paired: true, connected: true, services: [], deviceName: 'My browser' };
+  for (const [delivery, expected] of [
+    [accountDelivery('main', ['main']), /^Add another Discord account to use this\.$/],
+    [{ ...accountDelivery('main'), mirror: { enabled: false, accounts: [{ id: 'alt', state: 'idle' }] } }, /every saved account, not just the active one/],
+    [{ ...accountDelivery('main'), link, mirror: { enabled: true, suspended: true, accounts: [] } }, /^Paused while ChudPresence Link publishes/],
+    [{ ...accountDelivery(''), mirror: { enabled: true, accounts: [] } }, /^Choose an active account/],
+    [{ ...accountDelivery('main'), mirror: { enabled: true, accounts: [{ id: 'alt', state: 'idle' }] } }, /^Your other accounts share when there is activity/],
+  ]) {
+    const popup = await createAccountPopup(delivery);
+    assert.match(popup.document.getElementById('publish-all-summary').textContent, expected);
+    // While it is off, other accounts show as plain saved accounts.
+    if (!delivery.mirror?.enabled) {
+      assert.ok(popup.document.getElementById('settings-account-list').children
+        .every(item => ['Active account', 'Saved'].includes(item.querySelector('small').textContent)));
+    }
+  }
+  const signedOut = await createAccountPopup(accountDelivery('', []));
+  assert.equal(signedOut.document.getElementById('publish-all-row').hidden, true);
+});
+
+test('saved accounts with none active ask for a choice and show the worker notice', async () => {
+  const delivery = { ...accountDelivery(''), notice: 'The last activity on main could not be removed and may stay visible until its Discord session expires.' };
+  const popup = await createAccountPopup(delivery);
+  const chip = popup.document.getElementById('discord-action');
+  assert.equal(chip.dataset.state, 'choose');
+  assert.equal(chip.textContent, 'Choose account');
+  assert.equal(popup.document.getElementById('discord-title').textContent, 'Choose a Discord account');
+  assert.equal(popup.document.getElementById('discord-status').textContent, 'No account selected');
+  assert.equal(popup.document.getElementById('discord-disconnect').hidden, true);
+  const notice = popup.document.getElementById('discord-notice');
+  assert.equal(notice.hidden, false);
+  assert.equal(notice.classList.contains('is-error'), false);
+  assert.match(notice.textContent, /last activity on main/);
+});
+
+test('with a Link that takes accounts one at a time, accounts on local Discord show as sharing through Link', async () => {
+  const link = { transport: 'local', accountHandoff: true, paired: true, connected: true, services: [], deviceName: 'My browser',
+    accounts: [{ id: 'main', state: 'active' }, { id: 'alt', state: 'active' }, { id: 'third', state: 'blocked' }] };
+  const delivery = { ...accountDelivery('main', ['main', 'alt', 'third']), link,
+    mirror: { enabled: true, suspended: false, accounts: [{ id: 'third', state: 'active', message: '', backup: true }] } };
+  const popup = await createAccountPopup(delivery);
+  const [main, alt, third] = popup.document.getElementById('settings-account-list').children.map(item => item.querySelector('small'));
+  assert.equal(main.textContent, 'Active account · through ChudPresence Link');
+  assert.equal(alt.textContent, 'Sharing through ChudPresence Link');
+  assert.equal(third.textContent, 'Also sharing', 'an account Link is still being handed keeps its own session');
+  assert.equal(popup.document.getElementById('publish-all-summary').textContent,
+    'Also sharing on 2 other accounts. 1 through ChudPresence Link. Closing the browser clears them too, except after a crash.');
+  assert.equal(popup.document.getElementById('discord-status').textContent, 'Sharing as main through ChudPresence Link');
+  assert.match(popup.document.getElementById('hint').textContent, /Also on 2 other accounts\.$/);
 });

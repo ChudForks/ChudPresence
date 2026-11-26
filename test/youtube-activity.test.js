@@ -11,11 +11,12 @@ const miniSelector = 'ytd-miniplayer:not([hidden]) #movie_player, ' +
   'ytd-miniplayer:not([hidden]) .html5-video-player, #movie_player.ytp-miniplayer-active';
 const flush = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
 
-async function harness(source, { path = '/watch?v=abcdefghijk', bridge = true } = {}) {
+async function harness(source, { path = '/watch?v=abcdefghijk', bridge = true, settings = {} } = {}) {
   let now = 2000;
   let interval;
   let navigation;
   let mediaChange;
+  let settingsChange;
   let cleanup;
   let delayedRead = null;
   const listeners = new Map();
@@ -66,6 +67,8 @@ async function harness(source, { path = '/watch?v=abcdefghijk', bridge = true } 
     navigation: { onChange(callback) { navigation = callback; } },
     lifecycle: { signal: { aborted: false }, interval(callback) { interval = callback; },
       onCleanup(callback) { cleanup = callback; } },
+    settings: { getAll() { return Promise.resolve(settings); },
+      onChange(callback) { settingsChange = callback; } },
   };
   class FakeDate extends Date { static now() { return now; } }
   vm.runInNewContext(source, { ChudPresence, document, location, URL, URLSearchParams,
@@ -78,6 +81,7 @@ async function harness(source, { path = '/watch?v=abcdefghijk', bridge = true } 
     async advance() { now += 2000; interval(); await flush(); },
     async navigate(path) { now += 1000; location.href = new URL(path, location).href; navigation(); await flush(); },
     async change() { now += 1000; mediaChange(); await flush(); },
+    async settings(values) { now += 1000; settingsChange({ settings: values }); await flush(); },
     async event(event, target) {
       for (const listener of listeners.get(event) || []) listener({ target });
       await flush();
@@ -168,14 +172,22 @@ for (const [name, path] of sources) {
     assert.equal(activity.listeners.get('ended').size, 0);
   });
 
-  test(`${name} YouTube ignores home, search, subscription, and channel hover previews`, async () => {
-    for (const path of ['/', '/results?search_query=test', '/feed/subscriptions', '/@creator']) {
+  test(`${name} YouTube shows browsing, never a hover preview, on home, search, subscription, and channel pages`, async () => {
+    for (const [path, details] of [
+      ['/', 'Browsing YouTube'], ['/results?search_query=test', 'Searching YouTube'],
+      ['/feed/subscriptions', 'Browsing subscriptions'], ['/@creator', 'Browsing YouTube'],
+    ]) {
       for (const bridge of [true, false]) {
         const activity = await harness(source, { path, bridge });
-        assert.equal(activity.reports.at(-1), null);
-        await activity.advance();
-        assert.equal(activity.reports.at(-1), null);
+        for (const report of [activity.reports.at(-1), (await activity.advance(), activity.reports.at(-1))]) {
+          assert.equal(report.kind, 'generic');
+          assert.equal(report.focusPolicy, 'foreground');
+          assert.equal(report.display.details, details);
+          assert.doesNotMatch(JSON.stringify(report), /Watched video|search_query|test/);
+        }
       }
+      const off = await harness(source, { path, settings: { showBrowsing: false } });
+      assert.equal(off.reports.at(-1), null);
     }
   });
 
@@ -183,6 +195,8 @@ for (const [name, path] of sources) {
     const activity = await harness(source);
     assert.equal(activity.reports.at(-1).media.title, 'Watched video');
     await activity.navigate('/');
+    assert.equal(activity.reports.at(-1).display.details, 'Browsing YouTube');
+    await activity.settings({ showBrowsing: false });
     assert.equal(activity.reports.at(-1), null);
   });
 
@@ -218,7 +232,7 @@ for (const [name, path] of sources) {
     assert.equal(activity.reports.at(-1).playback.state, 'playing');
     miniplayer.getClientRects = () => [];
     await activity.advance();
-    assert.equal(activity.reports.at(-1), null);
+    assert.equal(activity.reports.at(-1).display.details, 'Browsing YouTube');
   });
 
   test(`${name} YouTube clears unstarted players and inactive Shorts`, async () => {

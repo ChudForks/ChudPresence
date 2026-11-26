@@ -20,6 +20,9 @@ async function createBackgroundHarness(activityPreferences = {}, {
   const publications = [];
   const diagnosticClears = [];
   const localEdits = [];
+  const accountChanges = [];
+  let profileRefreshes = 0;
+  const publishToAll = [];
   const activityEnabled = new Map(Object.keys(activityPreferences).map(id => [id, true]));
   let linkHooks;
   let renewals = 0;
@@ -57,6 +60,7 @@ async function createBackgroundHarness(activityPreferences = {}, {
       restoreAll() { return Promise.resolve(); }
       invalidateTab() { return Promise.resolve(); }
       preferencesFor(id) { return activityPreferences[id] || {}; }
+      presenceLogoFor() { return ''; }
       async setPreferences(id, patch) { return activityPreferences[id] = { ...activityPreferences[id], ...patch }; }
       async listInstalled() { return [...activityEnabled].map(([id, enabled]) => ({ id, enabled, preferences: activityPreferences[id] })); }
       async setEnabled(id, enabled) {
@@ -87,15 +91,23 @@ async function createBackgroundHarness(activityPreferences = {}, {
         return {};
       },
       async renew() { renewals++; return {}; },
+      async switchAccount(accountId) { accountChanges.push(['switch', accountId, publications.length]); return { state: 'connected' }; },
+      async removeAccount(accountId) { accountChanges.push(['remove', accountId, publications.length]); return { state: 'connected' }; },
+      async setup() { return { authenticated: true }; },
+      refreshProfile() { profileRefreshes++; },
+      setPublishToAllAccounts(value) { publishToAll.push([value, publications.length]); },
     },
     EXTENSION_NAME: 'Test',
     setTimeout: schedule, clearTimeout: cancel,
   });
   if (waitForReady) await ready;
   return {
-    callbacks: managerCallbacks, timers, publications, diagnosticClears, ready, localEdits, activityEnabled,
+    callbacks: managerCallbacks, timers, publications, diagnosticClears, ready, localEdits, activityEnabled, accountChanges,
     applyLinkedSettings: (id, patch) => linkHooks.applySettings(id, patch),
     renewals: () => renewals,
+    profileRefreshes: () => profileRefreshes,
+    publishToAll,
+    storageChanged: changes => { for (const listener of chrome.storage.onChanged.listeners) listener(changes, 'local'); },
     alarm: name => { for (const listener of chrome.alarms.onAlarm.listeners) listener({ name }); },
     sendMessage: (message, url = 'chrome-extension://test/activities.html', tab = undefined) => new Promise((resolve) =>
       chrome.runtime.onMessage.listeners[0](message, { url, tab }, resolve)),
@@ -130,6 +142,56 @@ test('Link pairing and sync controls reject messages from webpages', async () =>
     assert.equal(response.ok, false);
     assert.match(response.error, /only available on extension pages/);
   }
+});
+
+test('Discord account switching and removal are limited to extension pages and saved account IDs', async () => {
+  const harness = await createBackgroundHarness();
+  for (const type of ['SWITCH_DISCORD_ACCOUNT', 'REMOVE_DISCORD_ACCOUNT']) {
+    const response = await harness.sendMessage({ type, accountId: 'alt' }, 'https://example.com/');
+    assert.equal(response.ok, false);
+    assert.match(response.error, /only available on extension pages/);
+    for (const accountId of [undefined, '', 42, 'x'.repeat(129)]) {
+      const invalid = await harness.sendMessage({ type, accountId }, 'chrome-extension://test/popup.html');
+      assert.equal(invalid.ok, false);
+      assert.match(invalid.error, /Choose a saved Discord account/);
+    }
+  }
+  assert.deepEqual(harness.accountChanges, []);
+});
+
+test('switching Discord accounts republishes the current activity with the new account', async () => {
+  const harness = await createBackgroundHarness();
+  const before = harness.publications.length;
+  const switched = await harness.sendMessage({ type: 'SWITCH_DISCORD_ACCOUNT', accountId: 'alt' }, 'chrome-extension://test/popup.html');
+  assert.equal(switched.ok, true);
+  assert.equal(switched.setup.authenticated, true);
+  assert.deepEqual(harness.accountChanges, [['switch', 'alt', before]]);
+  assert.equal(harness.publications.length, before + 1);
+
+  const removed = await harness.sendMessage({ type: 'REMOVE_DISCORD_ACCOUNT', accountId: 'main' }, 'chrome-extension://test/popup.html');
+  assert.equal(removed.ok, true);
+  assert.deepEqual(harness.accountChanges.at(-1), ['remove', 'main', before + 1]);
+  assert.equal(harness.publications.length, before + 1);
+});
+
+test('the experimental publish-to-all setting reaches the publisher before publishing and when it changes', async () => {
+  let stored = { publishToAllAccounts: true };
+  const harness = await createBackgroundHarness({}, { getStoredSettings: async () => structuredClone(stored) });
+  assert.deepEqual(harness.publishToAll, [[true, 0]]);
+  stored = { publishToAllAccounts: false };
+  harness.storageChanged({ publishToAllAccounts: { oldValue: true, newValue: false } });
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+  assert.deepEqual(harness.publishToAll.at(-1)[0], false);
+  assert.ok(harness.publications.length >= 1);
+});
+
+test('only an extension page asking for state starts a Discord profile refresh', async () => {
+  const harness = await createBackgroundHarness();
+  assert.equal(harness.profileRefreshes(), 0);
+  assert.equal((await harness.sendMessage({ type: 'GET_STATE' }, 'https://example.com/')).ok, false);
+  assert.equal(harness.profileRefreshes(), 0);
+  await harness.sendMessage({ type: 'GET_STATE' }, 'chrome-extension://test/popup.html');
+  assert.equal(harness.profileRefreshes(), 1);
 });
 
 test('Link controls accept a trusted popup opened in a tab with a navigation hash', async () => {
@@ -261,6 +323,76 @@ test('document-exit clear publishes immediately before tab removal can forget th
   assert.equal(harness.publications[0].options.closing, true);
   harness.removeTab(9);
   assert.equal(harness.publications.length, 1);
+});
+
+test('a document that is about to unload clears presence at once, before the browser can quit', async () => {
+  const harness = await createBackgroundHarness();
+  harness.report();
+  harness.runTimer(250);
+  assert.equal(harness.publications.at(-1).intent.details, 'A song');
+  harness.callbacks.onUnloading('music', 9, 'source-document', 0);
+  assert.equal(harness.publications.length, 2);
+  assert.equal(harness.publications[1].intent, null);
+  assert.equal(harness.publications[1].options.closing, true);
+  // A repeated signal, or one from a document with no report, changes nothing.
+  harness.callbacks.onUnloading('music', 9, 'source-document', 0);
+  harness.callbacks.onUnloading('music', 9, 'another-document', 0);
+  assert.equal(harness.publications.length, 2);
+  assert.equal([...harness.timers.values()].filter(timer => timer.delay === 3000).length, 1);
+  // A report still in flight from the unloading document cannot bring it back.
+  harness.report();
+  harness.runTimer(250);
+  assert.equal(harness.publications.every((publication, index) => index === 0 || publication.intent === null), true);
+  // The real close then takes the ordinary path and leaves nothing to restore.
+  harness.removeTab(9);
+  assert.equal(harness.publications.at(-1).intent, null);
+  const count = harness.publications.length;
+  harness.runTimer(3000);
+  assert.equal(harness.publications.length, count);
+});
+
+test('a document that stayed open after signalling an unload gets its presence back with its elapsed time', async () => {
+  let now = 1_000_000;
+  const harness = await createBackgroundHarness({ music: { showTimestamps: false } }, { now: () => now });
+  harness.report();
+  harness.runTimer(250);
+  assert.deepEqual(harness.publications.at(-1).intent.timestamps, { start: 1000 });
+  harness.callbacks.onUnloading('music', 9, 'source-document', 0);
+  assert.equal(harness.publications.at(-1).intent, null);
+  now += 3_000;
+  harness.runTimer(3000);
+  await Promise.resolve();
+  assert.equal(harness.publications.at(-1).intent.details, 'A song');
+  assert.deepEqual(harness.publications.at(-1).intent.timestamps, { start: 1000 });
+  assert.equal(harness.publications.at(-1).options.closing, false);
+  // The hold is over: the next unload signal clears again.
+  harness.callbacks.onUnloading('music', 9, 'source-document', 0);
+  assert.equal(harness.publications.at(-1).intent, null);
+});
+
+test('closing a window asks each tab in turn: presence clears only when no other tab can still share', async () => {
+  const harness = await createBackgroundHarness();
+  for (const tabId of [9, 10]) harness.callbacks.onReport({ tabId, documentId: `document-${tabId}`, frameId: 0,
+    track: { activityId: 'music', kind: 'song', title: `Song ${tabId}`, playing: true } });
+  harness.runTimer(250);
+  assert.equal(harness.publications.at(-1).intent.details, 'Song 9');
+  harness.callbacks.onUnloading('music', 9, 'document-9', 0);
+  assert.equal(harness.publications.length, 1, 'an update for the other tab must not get ahead of the deletion');
+  harness.callbacks.onUnloading('music', 10, 'document-10', 0);
+  assert.equal(harness.publications.length, 2);
+  assert.equal(harness.publications[1].intent, null);
+  assert.equal(harness.publications[1].options.closing, true);
+});
+
+test('closing one of two sharing tabs hands presence to the other on the real close', async () => {
+  const harness = await createBackgroundHarness();
+  for (const tabId of [9, 10]) harness.callbacks.onReport({ tabId, documentId: `document-${tabId}`, frameId: 0,
+    track: { activityId: 'music', kind: 'song', title: `Song ${tabId}`, playing: true } });
+  harness.runTimer(250);
+  harness.callbacks.onUnloading('music', 9, 'document-9', 0);
+  harness.callbacks.onClear('music', 9, 'document-9', 0, { closing: true });
+  assert.equal(harness.publications.at(-1).intent.details, 'Song 10');
+  assert.equal(harness.publications.at(-1).options.closing, true);
 });
 
 test('foreground browsing suppresses immediately on tab/window exit and restores without another report', async () => {

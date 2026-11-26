@@ -125,16 +125,21 @@ export function createLinkClient({ storage, fetch: fetchRequest = globalThis.fet
     if (!(error instanceof LinkError)) error = new LinkError();
     if (['unauthorized', 'identity_changed', 'incompatible'].includes(error.code)) needsPairing = true;
     if (needsPairing) events.stop();
-    if (error.code === 'discord_unavailable' || error.code === 'publisher_busy') connected = true;
-    else if (!error.status || needsPairing || error.status >= 500) connected = false;
+    // Link answered: only desktop publishing is unavailable, which the publisher explains itself.
+    if (error.code === 'discord_unavailable' || error.code === 'publisher_busy') {
+      connected = true;
+      message = 'Connected to ChudPresence Link.';
+      return error;
+    }
+    if (!error.status || needsPairing || error.status >= 500) connected = false;
     message = error.message;
     return error;
   }
 
   async function raw(endpoint, path, { method = 'GET', body, token, keepalive = false, stream = false,
-    controller = new AbortController() } = {}) {
+    controller = new AbortController(), timeoutMs: limit = timeoutMs } = {}) {
     if (now() < retryAt) throw new LinkError('rate_limited', 429);
-    const timeout = schedule(() => controller.abort(), timeoutMs);
+    const timeout = schedule(() => controller.abort(), limit);
     try {
       const response = await fetchRequest(`${endpoint}${path}`, {
         method, mode: 'cors', signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store',
@@ -281,6 +286,10 @@ export function createLinkClient({ storage, fetch: fetchRequest = globalThis.fet
         syncEnabled: service.syncEnabled === true, syncRequested: service.syncRequested ?? service.syncEnabled === true,
         syncVersion: service.syncVersion, displayChoices, supportedFields,
         syncFields: (service.syncFields || ['display']).filter(field => allowed.includes(field)),
+        // Newer Link servers share the supported part of a selection and list the
+        // rest here; those settings stay local instead of pausing the service.
+        ...(Array.isArray(service.selectedFields)
+          ? { selectedFields: service.selectedFields.filter(field => allowed.includes(field)) } : {}),
         participants: (service.participants || []).map(peer => ({ deviceId: peer.deviceId,
           name: String(peer.name || 'Device').slice(0, 80), kind: peer.kind, ...valuesFor(peer) })),
       };
@@ -325,9 +334,13 @@ export function createLinkClient({ storage, fetch: fetchRequest = globalThis.fet
             continue;
           }
           for (const field of fieldsOf(edit)) {
-            if (!service.syncFields.includes(field) || field === 'display' && !service.displayChoices.includes(edit.display)) {
+            const local = !service.syncFields.includes(field);
+            if (local || field === 'display' && !service.displayChoices.includes(edit.display)) {
               delete edit[field]; delete edit.edits[field];
-              conflict = 'That setting is not supported by every linked device or is no longer selected for sync. The shared settings were kept.';
+              // A selected setting that left sync keeps this browser's value.
+              conflict = local && service.selectedFields?.includes(field)
+                ? 'A changed setting is not supported by every linked device, so it stays on this browser.'
+                : 'That setting is not supported by every linked device or is no longer selected for sync. The shared settings were kept.';
             }
           }
           if (!fieldsOf(edit).length) delete data.dirty[id];
@@ -375,6 +388,8 @@ export function createLinkClient({ storage, fetch: fetchRequest = globalThis.fet
 
   return Object.freeze({
     initialize, request, status, sync, inventoryChanged: requestSync,
+    /** Whether the paired Link advertised this capability when last checked. */
+    supports: capability => capabilities.includes(capability),
     configure(value) { hooks = value; },
     ready: () => Boolean(data.pairing) && !needsPairing,
     async pair({ code, name, port = LINK_DEFAULT_PORT }) {

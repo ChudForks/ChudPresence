@@ -34,6 +34,15 @@ function safeUrl(value) {
   }
 }
 
+// Discord rejects a whole presence whose image address is longer than this, so a longer
+// one is treated as missing, as ChudPresence Link already does.
+const MAX_ASSET_URL_LENGTH = 256;
+
+function assetUrl(value) {
+  const url = safeUrl(value);
+  return url.length <= MAX_ASSET_URL_LENGTH ? url : '';
+}
+
 function isNormalizedActivityReport(track) {
   return Boolean(track?.media && track?.playback && track?.display && track?.artwork);
 }
@@ -153,19 +162,19 @@ function timestamps(playback, nowMs) {
   return Number.isSafeInteger(end * 1000) ? { start, end } : null;
 }
 
-function statusDisplayType(report, settings) {
-  if (report.display.statusDisplayOverride) return report.display.statusDisplayOverride;
-  const selected = report.display.statusFields?.[settings.statusDisplay];
+function statusDisplayType(report, display, settings) {
+  if (display.statusDisplayOverride) return display.statusDisplayOverride;
+  const selected = display.statusFields?.[settings.statusDisplay];
   if (selected) return selected;
   if (settings.statusDisplay === 'app') return 'name';
   // Series-focused layouts can put the series above the episode instead.
-  if (report.kind === 'episode' && report.media.series && report.display.details === report.media.series) {
+  if (report.kind === 'episode' && report.media.series && display.details === report.media.series) {
     if (settings.statusDisplay === 'artist') return 'details';
     if (settings.statusDisplay === 'track') return 'state';
   }
   if (settings.statusDisplay === 'artist' || settings.statusDisplay === 'creator') return 'state';
   if (settings.statusDisplay === 'track' || settings.statusDisplay === 'video') return 'details';
-  return report.display.statusDisplay || 'name';
+  return display.statusDisplay || 'name';
 }
 
 /** Convert generic media data to a transport-neutral presence intent. */
@@ -174,23 +183,37 @@ export function createPresenceIntent(track, nowMs = Date.now(), settings = {}, a
   const report = reportForTrack(track);
   if (report.visibility !== 'normal' || !report.media?.title) return null;
 
-  const name = cleanText(report.display.name || report.activityName || EXTENSION_NAME, 128);
-  const details = cleanText(report.display.details || report.media.title);
+  // Alternative display swaps in the lines the Activity wrote for its alternative layout.
+  // What they hold is up to each Activity; reports without them keep their usual lines.
+  const alternative = settings.alternativeDisplay === true && report.alternativeDisplay
+    ? report.alternativeDisplay
+    : null;
+  const display = alternative || report.display;
+  const name = cleanText(alternative?.name || report.display.name || report.activityName || EXTENSION_NAME, 128);
+  const details = cleanText(display.details || report.media.title);
   if (!details) return null;
   const paused = report.playback.state === 'paused';
   const markers = [report.playback.live && 'Live', paused && 'Paused'].filter(Boolean);
   const state = cleanText(report.playback.elapsed
-    ? report.display.state ?? ''
-    : report.display.state || report.media.artist || report.media.creator || name);
+    ? display.state ?? ''
+    : display.state || report.media.artist || report.media.creator || name);
   const type = activityType(report);
   const streamUrl = safeUrl(report.url) || safeUrl(report.buttons?.[0]?.url);
-  const art = settings.showArtwork === false ? null : report.artwork;
-  const largeImage = safeUrl(art?.large);
-  const largeUrl = safeUrl(art?.largeUrl);
-  const smallImage = safeUrl(art?.small);
-  const detailsUrl = safeUrl(report.display.detailsUrl);
-  const stateUrl = safeUrl(report.display.stateUrl);
-  const hideState = report.display.hideState === true;
+  // The Activity's logo stands in for artwork that is switched off, missing, or unusable,
+  // so Discord does not fall back to ChudPresence's own application icon. With Artwork
+  // on, the rest of the reported artwork, such as a paused badge, stays with the logo.
+  const logo = assetUrl(settings.logo);
+  const reported = settings.showArtwork === false ? {}
+    : alternative?.largeText !== undefined ? { ...report.artwork, largeText: alternative.largeText }
+      : report.artwork || {};
+  const art = assetUrl(reported.large) ? reported
+    : logo ? { ...reported, large: logo, largeText: reported.largeText ?? name } : null;
+  const largeImage = assetUrl(art?.large);
+  const largeUrl = assetUrl(art?.largeUrl);
+  const smallImage = assetUrl(art?.small);
+  const detailsUrl = safeUrl(display.detailsUrl);
+  const stateUrl = safeUrl(display.stateUrl);
+  const hideState = display.hideState === true;
   const buttons = settings.showButtons === false
     ? []
     : (report.buttons || []).map((button) => {
@@ -207,7 +230,7 @@ export function createPresenceIntent(track, nowMs = Date.now(), settings = {}, a
     ...(detailsUrl ? { detailsUrl } : {}),
     state: hideState ? '' : markers.length ? `${cleanText(state, MAX_TEXT_LENGTH - markers.join(' • ').length - 3)} • ${markers.join(' • ')}` : state,
     ...(!hideState && stateUrl ? { stateUrl } : {}),
-    statusDisplayType: statusDisplayType(report, settings),
+    statusDisplayType: statusDisplayType(report, display, settings),
     timestamps: settings.showTimestamps === false ? { start: appStartedAt } : timestamps(report.playback, nowMs),
     assets: largeImage ? {
       largeImage,

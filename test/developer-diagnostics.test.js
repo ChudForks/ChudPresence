@@ -115,3 +115,21 @@ test('missing optional fields remain readable and invalid timestamps sort stably
   assert.match(output, /\[1970-01-01T00:00:00\.000Z\] INFO · Minimal \(minimal\) v1\.0\.0 · tab 0 · frame 0/);
   assert.match(output, /\[unknown time\] DEBUG · Minimal \(minimal\) v1\.0\.0 · tab unknown · frame unknown/);
 });
+
+test('snapshots name features that are off until ChudPresence updates and fields this version did not use', () => {
+  const [record] = fixture();
+  const limited = {
+    ...record,
+    missingFeatures: { recommendedVersion: '2.4.0', features: [
+      { name: 'Alternative display', minExtensionVersion: '2.3.0' }, { name: 'Chapters', minExtensionVersion: '2.4.0' }] },
+    ignoredFields: ['settingsUi.chapterList'], ignoredReportFields: ['overlay', 'display.statusDisplay: subtitle'],
+  };
+  const output = formatDeveloperDiagnostics([limited], { kind: 'snapshots' });
+  assert.match(output, /Off until ChudPresence v2\.4\.0: Alternative display \(v2\.3\.0\), Chapters \(v2\.4\.0\)/);
+  assert.match(output, /Metadata fields this version keeps but does not use:\n  settingsUi\.chapterList/);
+  assert.match(output, /Report fields this version left out:\n  overlay\n  display\.statusDisplay: subtitle/);
+  assert.match(formatDeveloperDiagnostics([{ ...record, missingFeatures: { recommendedVersion: '2.4.0', features: [] } }],
+    { kind: 'snapshots' }), /Off until ChudPresence v2\.4\.0: unnamed features/);
+  const plain = formatDeveloperDiagnostics([record], { kind: 'snapshots' });
+  for (const line of ['Off until', 'keeps but does not use', 'left out']) assert.equal(plain.includes(line), false, line);
+});

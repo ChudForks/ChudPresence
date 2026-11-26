@@ -14,6 +14,15 @@ metadataSchema.properties.pageAccess = {
   properties: {
     url: { type: 'boolean', default: false },
     media: { type: 'boolean', default: false },
+    title: {
+      description: 'The top document title as shown on the browser tab (extension 2.2.0). true always reads it; an object releases it only while the named boolean Activity setting is on.',
+      oneOf: [
+        { type: 'boolean', default: false },
+        { type: 'object', additionalProperties: false, required: ['setting'],
+          properties: { setting: { type: 'string', pattern: '^[a-z][A-Za-z0-9_-]{0,63}$',
+            description: 'ID of one of this Activity\'s own boolean settings. Checked by runtime validation.' } } },
+      ],
+    },
     queryParameters: { type: 'array', maxItems: 16, uniqueItems: true, items: {
       type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z_][A-Za-z0-9_-]{0,63}$',
       description: 'Explicit public query keys only. Credential/OAuth keys are rejected by runtime validation.' },

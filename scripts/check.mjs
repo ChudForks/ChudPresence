@@ -32,7 +32,7 @@ for (const file of [...await javascriptFiles(extension), ...await javascriptFile
 }
 const activities = path.join(root, 'ChudPresence-Activities');
 const bundledYouTube = path.join(extension, 'default-activities', 'youtube');
-for (const filename of ['metadata.json', 'activity.js', 'icon.png']) {
+for (const filename of ['metadata.json', 'activity.js', 'icon.png', 'banner.webp']) {
   const bundled = await fs.readFile(path.join(bundledYouTube, filename));
   assert.ok(bundled.length > 0, `bundled YouTube ${filename} is empty`);
   try {
@@ -68,6 +68,8 @@ assert.equal(runtimeContract.MAX_ACTIVITY_METADATA_BYTES, apiContract.limits.met
 assert.equal(runtimeContract.MAX_ACTIVITY_REPORT_BYTES, apiContract.limits.reportBytes);
 assert.equal(runtimeContract.MAX_ACTIVITY_SOURCE_BYTES, apiContract.limits.sourceBytes);
 assert.equal(runtimeContract.MAX_ACTIVITY_ICON_BYTES, apiContract.limits.iconBytes);
+assert.equal(runtimeContract.MAX_ACTIVITY_BANNER_BYTES, apiContract.limits.bannerBytes);
+assert.deepEqual(runtimeContract.ACTIVITY_BANNER_FILES, apiContract.bannerFiles);
 
 let activitiesContractAvailable = true;
 try {

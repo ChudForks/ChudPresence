@@ -87,6 +87,83 @@ test('display controls are opt-in and a later playback report restores saved pre
   }
 });
 
+test('Alternative display swaps in the lines each Activity wrote for its alternative layout', () => {
+  for (const apiVersion of [1, 2]) {
+    const report = normalizeActivityReport({
+      kind: 'episode', media: { title: 'The 5 Spirit Guardians', series: 'Black Clover' },
+      display: { details: 'Black Clover', detailsUrl: 'https://www.crunchyroll.com/series/GRE50KV36',
+        state: 'Season 1 Part 4, Episode 1' },
+      alternativeDisplay: { name: 'Black Clover', details: 'The 5 Spirit Guardians', state: 'Season 1 Part 4, Episode 1',
+        statusFields: { app: 'name', artist: 'name', track: 'details' }, largeText: 'Season 1 Part 4' },
+      artwork: { large: 'https://example.com/poster.png', largeText: 'The 5 Spirit Guardians' },
+      playback: { state: 'playing', position: 60, duration: 1430 },
+    }, apiVersion);
+    const track = { ...report, activityName: 'Crunchyroll' };
+    const discord = (settings, value = track) =>
+      buildHeadlessActivity(createPresenceIntent(value, 100_000, settings), '1549066134706323548');
+
+    const usual = discord({ statusDisplay: 'app' });
+    assert.equal(usual.name, 'Crunchyroll');
+    assert.equal(usual.details, 'Black Clover');
+    assert.equal(usual.details_url, 'https://www.crunchyroll.com/series/GRE50KV36');
+    assert.equal(usual.assets.large_text, 'The 5 Spirit Guardians');
+
+    const alternative = discord({ statusDisplay: 'app', alternativeDisplay: true });
+    assert.equal(alternative.name, 'Black Clover');
+    assert.equal(alternative.details, 'The 5 Spirit Guardians');
+    assert.equal(alternative.state, 'Season 1 Part 4, Episode 1');
+    // Links and other lines come only from the alternative layout.
+    assert.equal(Object.hasOwn(alternative, 'details_url'), false);
+    assert.equal(alternative.assets.large_text, 'Season 1 Part 4');
+    assert.equal(alternative.assets.large_image, 'https://example.com/poster.png');
+    assert.equal(alternative.status_display_type, 0);
+    assert.equal(discord({ statusDisplay: 'artist', alternativeDisplay: true }).status_display_type, 0);
+    assert.equal(discord({ statusDisplay: 'track', alternativeDisplay: true }).status_display_type, 2);
+    // A paused marker still follows the second line.
+    const paused = { ...track, playback: { ...track.playback, state: 'paused' } };
+    assert.equal(discord({ alternativeDisplay: true }, paused).state, 'Season 1 Part 4, Episode 1 • Paused');
+    // With artwork off, the Activity logo keeps the alternative name as its text.
+    const logo = createPresenceIntent(track, 100_000,
+      { alternativeDisplay: true, showArtwork: false, logo: 'https://example.com/logo.png' });
+    assert.equal(logo.assets.largeImage, 'https://example.com/logo.png');
+    assert.equal(logo.assets.largeText, 'Black Clover');
+  }
+});
+
+test('reports without alternative lines keep their usual lines while Alternative display is on', () => {
+  const report = normalizeActivityReport({
+    kind: 'generic', media: { title: 'Browsing Crunchyroll' }, display: { details: 'Browsing Crunchyroll', hideState: true },
+  });
+  const intent = createPresenceIntent({ ...report, activityName: 'Crunchyroll' }, 100_000, { alternativeDisplay: true });
+  assert.equal(intent.name, 'Crunchyroll');
+  assert.equal(intent.details, 'Browsing Crunchyroll');
+  assert.equal(intent.state, '');
+});
+
+test('a report can choose the line for each saved status choice, and an override still wins', () => {
+  for (const apiVersion of [1, 2]) {
+    // A movie with its year on the second line: the artist choice shows the title, not the year.
+    const movie = normalizeActivityReport({
+      kind: 'movie', media: { title: 'Scarface' },
+      display: { details: 'Scarface', state: '1983', statusFields: { artist: 'details' } },
+      playback: { state: 'playing', position: 132, duration: 10190 },
+    }, apiVersion);
+    const shown = (statusDisplay, report = movie) =>
+      createPresenceIntent({ ...report, activityName: 'Netflix' }, 100_000, { statusDisplay }).statusDisplayType;
+    assert.deepEqual(['app', 'artist', 'track'].map((choice) => shown(choice)), ['name', 'details', 'details']);
+    const intent = createPresenceIntent({ ...movie, activityName: 'Netflix' }, 100_000, { statusDisplay: 'artist' });
+    const activity = buildHeadlessActivity(intent, '1549066134706323548');
+    assert.equal(activity.status_display_type, 2);
+    assert.equal(activity.details, 'Scarface');
+    assert.equal(activity.state, '1983');
+    // Choices the map leaves out keep the usual lines.
+    const unmapped = { ...movie, display: { ...movie.display, statusFields: { track: 'state' } } };
+    assert.deepEqual(['app', 'artist', 'track'].map((choice) => shown(choice, unmapped)), ['name', 'state', 'state']);
+    const overridden = { ...movie, display: { ...movie.display, statusDisplayOverride: 'name' } };
+    assert.deepEqual(['app', 'artist', 'track'].map((choice) => shown(choice, overridden)), ['name', 'name', 'name']);
+  }
+});
+
 test('generic v2 pages preserve mode names, empty state and elapsed time through Discord formatting', () => {
   const report = normalizeActivityReport({
     kind: 'generic', media: { title: 'test' },
@@ -288,6 +365,55 @@ test('applies installed Activity status, artwork, timer, and button preferences'
   assert.equal(intent.assets, null);
   assert.deepEqual(intent.timestamps, { start: 1000 });
   assert.deepEqual(intent.buttons, []);
+});
+
+test('with Artwork off, an Activity logo replaces its artwork', () => {
+  const logo = 'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/main/activities/netflix/icon.png';
+  const track = {
+    activityId: 'netflix',
+    activityName: 'Netflix',
+    kind: 'episode',
+    media: { title: 'Episode', series: 'Series' },
+    playback: { state: 'paused', position: 30, duration: 1200 },
+    display: { details: 'Series', state: 'Episode' },
+    artwork: { large: 'https://occ.nflxso.net/art.jpg', largeText: 'S1:E2', small: 'https://example.com/pause.png' },
+    buttons: [],
+    visibility: 'normal',
+  };
+  assert.deepEqual(createPresenceIntent(track, 1_000_000, { showArtwork: false, logo }).assets,
+    { largeImage: logo, largeText: 'Netflix' }, 'the logo is shown alone, labeled with the Activity');
+  assert.equal(createPresenceIntent(track, 1_000_000, { showArtwork: true, logo }).assets.largeImage, track.artwork.large,
+    'artwork still wins while Artwork is on');
+  assert.equal(createPresenceIntent(track, 1_000_000, { showArtwork: false, logo: 'http://example.com/logo.png' }).assets, null,
+    'an unsafe logo address is not sent');
+});
+
+test('the Activity logo stands in for missing, unsafe, or overlong artwork', () => {
+  const logo = 'https://raw.githubusercontent.com/ChudForks/ChudPresence-Activities/main/activities/anikoto/icon.png';
+  const pause = 'https://example.com/pause.png';
+  const tooLong = `https://example.com/${'a'.repeat(240)}.jpg`;
+  const intent = (artwork, settings = { logo }) => createPresenceIntent({
+    activityId: 'anikoto',
+    activityName: 'Anikoto',
+    kind: 'episode',
+    media: { title: 'Episode', series: 'Series' },
+    playback: { state: 'paused', position: 30, duration: 1200 },
+    display: { details: 'Series', state: 'Episode' },
+    artwork,
+    buttons: [],
+    visibility: 'normal',
+  }, 1_000_000, settings);
+
+  assert.deepEqual(intent({ small: pause, smallText: 'Paused' }).assets,
+    { largeImage: logo, largeText: 'Anikoto', smallImage: pause, smallText: 'Paused' },
+    'missing artwork keeps its paused badge beside the logo');
+  assert.deepEqual(intent({ large: 'http://example.com/poster.jpg', largeText: 'S1:E2' }).assets,
+    { largeImage: logo, largeText: 'S1:E2' }, 'an unsafe poster gives way to the logo, keeping its text');
+  assert.equal(intent({ large: tooLong }).assets.largeImage, logo, 'Discord would reject a poster address this long');
+  assert.equal(intent({ large: 'https://example.com/poster.jpg', small: tooLong }).assets.smallImage, undefined,
+    'an overlong badge is left out rather than rejecting the presence');
+  assert.equal(intent({ large: 'https://example.com/poster.jpg' }).assets.largeImage, 'https://example.com/poster.jpg');
+  assert.equal(intent({}, {}).assets, null, 'without a logo, missing artwork still sends no image');
 });
 
 test('forwards a paused album-art badge as the small image', () => {

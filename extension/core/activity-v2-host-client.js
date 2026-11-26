@@ -3,10 +3,11 @@
 import { acquireActivitySandboxDocument, releaseActivitySandboxDocument } from '../discord/shutdown-cleanup.js';
 import { isBackgroundSuspending } from '../platform/browser-api.js';
 export class ActivityV2HostClient {
-  constructor({ api, onRequest, onFailure, acquireDocument, releaseDocument, isSuspending = isBackgroundSuspending } = {}) {
+  constructor({ api, onRequest, onFailure, onExpire, acquireDocument, releaseDocument, isSuspending = isBackgroundSuspending } = {}) {
     this.api = api;
     this.onRequest = onRequest;
     this.onFailure = onFailure;
+    this.onExpire = onExpire;
     this.acquireDocument = acquireDocument;
     this.releaseDocument = releaseDocument;
     this.isSuspending = isSuspending;
@@ -85,6 +86,14 @@ export class ActivityV2HostClient {
     if (port !== this.port) return;
     const session = this.sessions.get(message?.key);
     if (!session) return;
+    if (message.type === 'expired') {
+      // The page sent no snapshot for a while. Its context is not marked as
+      // failed, so the page's next snapshot starts a fresh session (sending
+      // the source again); until then, onExpire clears its presence.
+      this.stop(session.key);
+      await this.onExpire?.(session);
+      return;
+    }
     if (message.type === 'error') {
       this.failedContexts.set(session.context, { capability: session.identity.capability,
         id: session.identity.activityId, tabId: session.sender.tab.id });

@@ -2,31 +2,55 @@ import {
   authorize,
   DiscordRateLimitError,
   discordRequest,
+  ensureAccountReady,
   getAccessToken,
+  getActiveAccountId,
   getAuthState,
   getClientId,
   getRedirectUrl,
+  hasAccount,
   initializeAuth,
+  isRequestRejected,
+  refreshAccountProfile,
+  removeSavedAccount,
   revokeAuthorization,
+  setActiveAccount,
 } from './auth.js';
 import { buildHeadlessActivity } from './activity-builder.js';
 import { armShutdownCleanup, disarmShutdownCleanup, onShutdownCleanup } from './shutdown-cleanup.js';
+import { createMirrorPublisher } from './mirror.js';
 
 const SESSION_STORAGE_KEY = 'discordHeadlessSession';
 const LAST_INTENT_STORAGE_KEY = 'discordLastIntent';
 const CLEANUP_DIAGNOSTIC_STORAGE_KEY = 'discordCleanupDiagnostic';
 export const RENEW_ALARM = 'discord-presence-renew';
-const ABSOLUTE_MIN_UPDATE_INTERVAL_MS = 4_200;
-const MIN_UPDATE_INTERVAL_MS = 12_000;
+// Changes are sent at once, then coalesced: at most one write per interval.
+const MIN_UPDATE_INTERVAL_MS = 4_200;
+// Discord already shows an unchanged presence, so it is written again only this
+// often, to keep its session fresh. A change to the details, artwork, or other
+// fields, or to the timestamps by 3 seconds or more, is still sent at once.
+const UNCHANGED_REFRESH_MS = 5 * 60_000;
+// After a failed update (not a rate limit), wait before trying again, doubling
+// with each consecutive failure. Reports in the meantime only replace the
+// presence that the retry will send.
+const FIRST_FAILURE_RETRY_MS = 5_000;
+const MAX_FAILURE_RETRY_MS = 5 * 60_000;
 
 let sessionToken = '';
 let lastIntent = null;
 let lastApplicationId = '';
 let lastActivityIdentity = '';
 let lastSentAt = 0;
+// Every attempt counts toward the minimum interval, including failed ones.
+let lastAttemptAt = 0;
 let rateLimitUntil = 0;
-let rateLimitTimer = 0;
-let scheduledRateLimitUntil = 0;
+let failureCount = 0;
+let failureUntil = 0;
+let failureMessage = '';
+// The presence Discord last refused. A different presence need not wait out the backoff.
+let rejectedIdentity = '';
+let retryTimer = 0;
+let scheduledRetryAt = 0;
 let pendingIntent = null;
 let pendingApplicationId = '';
 let updateTimer = 0;
@@ -43,6 +67,12 @@ let writeQueue = Promise.resolve();
 let shutdownCleanup = { state: 'not-armed', reason: '' };
 let lastCleanupAttempt = null;
 let disconnectWarning = '';
+// Shown with the account list until the next account change.
+let accountNotice = '';
+// Accounts ChudPresence Link publishes to through local Discord. Each one's
+// session here is deleted before it is handed over, and nothing writes to it
+// again until Link gives it back, so no account shows the activity twice.
+const localAccounts = new Set();
 let currentStatus = {
   id: 'discord-headless',
   available: false,
@@ -61,6 +91,31 @@ function recordCleanupAttempt(state, source = 'worker', httpStatus = null) {
 
 onShutdownCleanup(({ state, httpStatus }) => recordCleanupAttempt(state, 'document', httpStatus));
 
+// Experimental "publish to all accounts": the other saved accounts mirror the
+// active account. Without an active account nothing is mirrored.
+const mirror = createMirrorPublisher({
+  request: discordRequest,
+  storage: {
+    get: keys => chrome.storage.local.get(keys),
+    set: values => chrome.storage.local.set(values),
+    remove: keys => chrome.storage.local.remove(keys),
+  },
+  targets() {
+    const state = getAuthState();
+    return state.authenticated
+      ? state.accounts.filter(account => !account.active && !localAccounts.has(account.id)).map(account => account.id) : [];
+  },
+  hasAccount,
+  applicationId: getClientId,
+  // Targets come from the saved accounts, so they must be loaded first.
+  ready: initializeAuth,
+  // Each mirrored account gets its own browser-close request, keyed apart from
+  // the active account's, which this publisher keeps arming as before.
+  getAccessToken,
+  armShutdownCleanup,
+  disarmShutdownCleanup,
+});
+
 function setStatus(state, message, available = false) {
   currentStatus = {
     id: 'discord-headless',
@@ -68,10 +123,26 @@ function setStatus(state, message, available = false) {
     state,
     message,
     ...getAuthState(),
+    notice: accountNotice,
     shutdownCleanup,
     lastCleanupAttempt,
   };
   return currentStatus;
+}
+
+/** Refresh the saved-account list without changing the delivery state. */
+function syncAccountStatus() {
+  currentStatus = { ...currentStatus, ...getAuthState(), notice: accountNotice };
+  return currentStatus;
+}
+
+/** Pick up the active account's current username and avatar without delaying presence. */
+function refreshActiveProfile() {
+  const accountId = getActiveAccountId();
+  if (!accountId) return;
+  refreshAccountProfile(accountId).then((changed) => {
+    if (changed) syncAccountStatus();
+  }).catch(() => {});
 }
 
 function refreshIdleStatus() {
@@ -80,7 +151,9 @@ function refreshIdleStatus() {
     return setStatus('configuration-required', 'Discord connection is unavailable in this build.', false);
   }
   if (!authState.authenticated) {
-    return setStatus('disconnected', disconnectWarning || 'Connect Discord to start sharing your activity.', false);
+    return setStatus('disconnected', disconnectWarning || (authState.accounts?.length
+      ? 'Choose a Discord account to start sharing your activity.'
+      : 'Connect Discord to start sharing your activity.'), false);
   }
   return setStatus('connected', `Connected as ${authState.user?.username || 'Discord user'}.`, true);
 }
@@ -96,9 +169,19 @@ function clearPendingRetry() {
   pendingUpdateApplicationId = '';
   pendingIntent = null;
   pendingApplicationId = '';
-  if (rateLimitTimer) clearTimeout(rateLimitTimer);
-  rateLimitTimer = 0;
-  scheduledRateLimitUntil = 0;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = 0;
+  scheduledRetryAt = 0;
+}
+
+// Discord limits belong to the account: the next account starts without a wait.
+function resetBackoff() {
+  rateLimitUntil = 0;
+  failureCount = 0;
+  failureUntil = 0;
+  failureMessage = '';
+  rejectedIdentity = '';
+  lastAttemptAt = 0;
 }
 
 function enqueueScheduledUpdate(intent, applicationId, force, generation) {
@@ -147,42 +230,62 @@ function retryDelayMessage(delayMs) {
   return `${Math.max(1, Math.ceil(delayMs / 1_000))} seconds`;
 }
 
-function scheduleRateLimitRetry() {
+// One timer retries the newest waiting presence once Discord's retry-after and
+// any failure backoff have both passed.
+function scheduleRetry() {
   if (!pendingIntent) return;
-  if (rateLimitTimer && scheduledRateLimitUntil >= rateLimitUntil) return;
-  if (rateLimitTimer) clearTimeout(rateLimitTimer);
+  const retryAt = Math.max(rateLimitUntil, failureUntil);
+  if (retryTimer && scheduledRetryAt >= retryAt) return;
+  if (retryTimer) clearTimeout(retryTimer);
 
-  scheduledRateLimitUntil = rateLimitUntil;
-  rateLimitTimer = setTimeout(() => {
-    rateLimitTimer = 0;
-    scheduledRateLimitUntil = 0;
+  scheduledRetryAt = retryAt;
+  retryTimer = setTimeout(() => {
+    retryTimer = 0;
+    scheduledRetryAt = 0;
     if (!pendingIntent || !getAuthState().authenticated) return;
 
     const intent = pendingIntent;
     const applicationId = pendingApplicationId;
     enqueueScheduledUpdate(intent, applicationId, true, pendingIntentGeneration);
-  }, Math.max(0, rateLimitUntil - Date.now()));
+  }, Math.max(0, retryAt - Date.now()));
+}
+
+// Keep the newest presence for the retry instead of sending it now.
+function deferUntilRetry(intent, applicationId, generation) {
+  pendingIntent = intent;
+  pendingApplicationId = applicationId || '';
+  pendingIntentGeneration = generation;
+  scheduleRetry();
+  return retryStatus();
+}
+
+function retryStatus() {
+  const now = Date.now();
+  const delay = retryDelayMessage(Math.max(rateLimitUntil, failureUntil) - now);
+  if (rateLimitUntil > now) {
+    return setStatus('rate-limited', `Discord is rate limiting presence updates. Retrying in ${delay}.`, false);
+  }
+  return setStatus('error', `${failureMessage} Retrying in ${delay}.`, false);
+}
+
+function recordFailure(error, intent, applicationId) {
+  failureCount += 1;
+  failureUntil = Date.now() + Math.min(MAX_FAILURE_RETRY_MS, FIRST_FAILURE_RETRY_MS * 2 ** Math.min(failureCount - 1, 16));
+  const message = String(error?.message || 'Discord presence update failed.');
+  failureMessage = /[.!?]$/.test(message) ? message : `${message}.`;
+  const activity = isRequestRejected(error) ? buildHeadlessActivity(intent, applicationId || getClientId()) : null;
+  rejectedIdentity = activityIdentity(activity);
 }
 
 function handleDeliveryError(error, intent, applicationId, generation = intentGeneration) {
   if (!getAuthState().authenticated) return refreshIdleStatus();
-  if (error instanceof DiscordRateLimitError) {
-    rateLimitUntil = Math.max(rateLimitUntil, Date.now() + error.retryAfterMs);
-  }
+  const rateLimited = error instanceof DiscordRateLimitError;
+  if (rateLimited) rateLimitUntil = Math.max(rateLimitUntil, Date.now() + error.retryAfterMs);
+  // Failed updates back off. A failed clear is retried by the next clear or renewal.
+  else if (intent) recordFailure(error, intent, applicationId);
   if (generation !== intentGeneration) return currentStatus;
-  if (!(error instanceof DiscordRateLimitError)) {
-    return setStatus('error', error.message || 'Discord presence update failed.', false);
-  }
-
-  pendingIntent = intent;
-  pendingApplicationId = applicationId || '';
-  pendingIntentGeneration = generation;
-  scheduleRateLimitRetry();
-  return setStatus(
-    'rate-limited',
-    `Discord is rate limiting presence updates. Retrying in ${retryDelayMessage(rateLimitUntil - Date.now())}.`,
-    false,
-  );
+  if (!intent && !rateLimited) return setStatus('error', error.message || 'Discord presence update failed.', false);
+  return deferUntilRetry(intent, applicationId, generation);
 }
 
 function activityIdentity(activity) {
@@ -230,16 +333,31 @@ async function armCurrentShutdownCleanup() {
 
 async function updateSession(intent, applicationId, force = false, generation = intentGeneration) {
   if (!getAuthState().authenticated) return refreshIdleStatus();
-  if (rateLimitUntil > Date.now()) {
-    throw new DiscordRateLimitError(rateLimitUntil - Date.now());
-  }
+  // Link publishes to the active account through local Discord.
+  if (localAccounts.has(getActiveAccountId())) return refreshIdleStatus();
+  const now = Date.now();
   const activity = buildHeadlessActivity(intent, applicationId || getClientId());
-  if (!activity) return clearSession();
-
   const identity = activityIdentity(activity);
-  const interval = identity === lastActivityIdentity && !timingChanged(intent)
-    ? MIN_UPDATE_INTERVAL_MS : ABSOLUTE_MIN_UPDATE_INTERVAL_MS;
-  const remaining = interval - (Date.now() - lastSentAt);
+  // Discord already shows this presence and its session was written recently,
+  // so another write would change nothing. Corrections still waiting for an
+  // older presence no longer apply. Renewals and retries (force) still write.
+  if (!force && activity && identity === lastActivityIdentity && !timingChanged(intent) &&
+      now - lastSentAt < UNCHANGED_REFRESH_MS) {
+    clearPendingRetry();
+    return setStatus('active', `Sharing activity as ${getAuthState().user?.username || 'your Discord account'}.`, true);
+  }
+  if (rateLimitUntil > now) {
+    throw new DiscordRateLimitError(rateLimitUntil - now);
+  }
+  if (!activity) return clearSession();
+  // After a failure, wait out the backoff. If Discord refused the presence
+  // itself, a changed one (the next song or episode) may succeed, so it goes
+  // now, still spaced by the minimum interval from the last attempt.
+  if (!force && failureUntil > now && !(rejectedIdentity && identity !== rejectedIdentity)) {
+    return deferUntilRetry(intent, applicationId, generation);
+  }
+
+  const remaining = MIN_UPDATE_INTERVAL_MS - (now - Math.max(lastSentAt, lastAttemptAt));
   if (!force && remaining > 0) {
     // Keep the latest correction even if a background tab has no further events.
     scheduleUpdate(intent, applicationId, remaining, generation);
@@ -249,6 +367,7 @@ async function updateSession(intent, applicationId, force = false, generation = 
   const body = { activities: [activity] };
   if (sessionToken) body.token = sessionToken;
   let result;
+  lastAttemptAt = Date.now();
   try {
     result = await discordRequest('/users/@me/headless-sessions', {
       method: 'POST',
@@ -259,6 +378,7 @@ async function updateSession(intent, applicationId, force = false, generation = 
     // An update error does not prove the existing session is gone. Delete it
     // successfully before creating a replacement that would lose its token.
     await clearSession();
+    lastAttemptAt = Date.now();
     result = await discordRequest('/users/@me/headless-sessions', {
       method: 'POST',
       body: JSON.stringify({ activities: [activity] }),
@@ -270,6 +390,10 @@ async function updateSession(intent, applicationId, force = false, generation = 
   lastApplicationId = applicationId || '';
   lastActivityIdentity = identity;
   lastSentAt = Date.now();
+  failureCount = 0;
+  failureUntil = 0;
+  failureMessage = '';
+  rejectedIdentity = '';
   clearPendingRetry();
   await Promise.all([saveSession(), saveLastIntent()]);
   await armCurrentShutdownCleanup().catch(() => false);
@@ -294,9 +418,10 @@ async function clearSession({ keepalive = false } = {}) {
     ? Promise.reject(new Error('Connect Discord to finish deleting the previous presence session.'))
     : discordRequest('/users/@me/headless-sessions/delete', {
       method: 'POST',
-      // Firefox 133+ can keep this authenticated request alive after the last
-      // source document starts closing. It is deliberately limited to cleanup:
-      // normal presence writes should not outlive their initiating context.
+      // keepalive lets this request outlive the context that started it. It is
+      // deliberately limited to cleanup: normal presence writes should not.
+      // It does not survive a Firefox quit, which is why Firefox clears from a
+      // closing page's beforeunload instead (see DOCUMENT_UNLOAD_HOLD_MS).
       keepalive,
       body: JSON.stringify({ token }),
     });
@@ -318,6 +443,75 @@ async function clearSession({ keepalive = false } = {}) {
   return refreshIdleStatus();
 }
 
+// Forget a session that could not be deleted. Without renewals it expires on
+// Discord's side; its token cannot be used once its account is no longer active.
+async function abandonSession() {
+  sessionToken = '';
+  lastIntent = null;
+  lastApplicationId = '';
+  lastActivityIdentity = '';
+  lastSentAt = 0;
+  await Promise.all([saveSession(), saveLastIntent()]);
+  await disarmShutdownCleanup().catch(() => {});
+  shutdownCleanup = { state: 'not-armed', reason: '' };
+}
+
+async function disconnectActive() {
+  let cleanupFailed = false;
+  try {
+    await clearSession();
+  } catch {
+    cleanupFailed = true;
+  }
+  // Keep revocation in the same queue as presence writes. Otherwise a
+  // concurrent publish can create a session with credentials about to go.
+  await revokeAuthorization();
+  // With no active account, the other accounts stop mirroring it.
+  void mirror.syncAll();
+  clearPendingRetry();
+  resetBackoff();
+  // An explicit disconnect is also the recovery path for broken auth.
+  // Unlike routine presence clearing, it must not depend on remote cleanup.
+  if (cleanupFailed) await abandonSession();
+  accountNotice = '';
+  disconnectWarning = cleanupFailed
+    ? 'Disconnected from Discord. The last activity could not be removed and may remain visible until its session expires. You can connect again.'
+    : '';
+  return refreshIdleStatus();
+}
+
+// Runs in the write queue: the previous account's session is deleted (or
+// abandoned) before any presence can be written with the next account.
+async function activateAccount(accountId) {
+  if (!hasAccount(accountId)) throw new Error('That Discord account is no longer saved. Add it again.');
+  if (accountId === getActiveAccountId()) {
+    disconnectWarning = '';
+    return refreshIdleStatus();
+  }
+  const previous = getAuthState();
+  let cleanupFailed = false;
+  if (previous.authenticated) {
+    try {
+      await clearSession();
+    } catch {
+      cleanupFailed = true;
+    }
+  }
+  if (cleanupFailed || !previous.authenticated) await abandonSession();
+  clearPendingRetry();
+  resetBackoff();
+  await setActiveAccount(accountId);
+  // Once it is active the account is no longer a mirror target; delete its
+  // mirrored session before the main publisher creates one for it.
+  await mirror.release(accountId);
+  disconnectWarning = '';
+  accountNotice = cleanupFailed
+    ? `The last activity on ${previous.user?.username || 'your previous account'} could not be removed and may stay visible until its Discord session expires.`
+    : '';
+  refreshActiveProfile();
+  return refreshIdleStatus();
+}
+
 function enqueue(operation) {
   writeQueue = writeQueue.catch(() => {}).then(operation);
   return writeQueue;
@@ -325,6 +519,7 @@ function enqueue(operation) {
 
 async function loadPersistedSession() {
   await initializeAuth();
+  await mirror.initialize();
   const stored = await chrome.storage.local.get([SESSION_STORAGE_KEY, CLEANUP_DIAGNOSTIC_STORAGE_KEY]);
   const transient = await chrome.storage.session.get(LAST_INTENT_STORAGE_KEY);
   sessionToken = String(stored[SESSION_STORAGE_KEY] || '');
@@ -363,68 +558,76 @@ export const discordPresence = Object.freeze({
   },
 
   status() {
-    return { ...currentStatus, shutdownCleanup, lastCleanupAttempt };
+    return { ...currentStatus, shutdownCleanup, lastCleanupAttempt, mirror: mirror.status() };
   },
 
   async suspend() {
     intentGeneration += 1;
     clearPendingRetry();
     await this.initialize();
+    // Experimental mirroring is best effort and never holds up a Link handoff.
+    void mirror.suspend();
     // Handoff must observe cleanup failures. Ordinary publish(null) instead
     // returns an error status and retains its token for later recovery.
     return enqueue(() => clearSession());
   },
 
+  /** Sign in to a Discord account, save it, and make it the active account. */
   async connect() {
     await this.initialize();
-    setStatus('connecting', 'Finish signing in to Discord to continue…', false);
+    // While another account is added, the active account keeps its delivery state.
+    if (!getAuthState().authenticated) setStatus('connecting', 'Finish signing in to Discord to continue…', false);
+    let accountId;
     try {
-      await authorize();
-      disconnectWarning = '';
-      return refreshIdleStatus();
+      ({ accountId } = await authorize());
     } catch (error) {
-      setStatus('error', error.message || 'Discord authorization failed.', false);
+      if (!getAuthState().authenticated) setStatus('error', error.message || 'Discord authorization failed.', false);
       throw error;
     }
+    intentGeneration += 1;
+    return enqueue(() => activateAccount(accountId));
+  },
+
+  /** Publish with another saved account, without signing in again. */
+  async switchAccount(accountId) {
+    await this.initialize();
+    if (!hasAccount(accountId)) throw new Error('That Discord account is no longer saved. Add it again.');
+    if (accountId === getActiveAccountId()) return syncAccountStatus();
+    // Confirm the next account can sign in before leaving the current one.
+    await ensureAccountReady(accountId);
+    intentGeneration += 1;
+    return enqueue(() => activateAccount(accountId));
+  },
+
+  /** Forget a saved account. Removing the active account disconnects it. */
+  async removeAccount(accountId) {
+    await this.initialize();
+    if (!hasAccount(accountId)) return syncAccountStatus();
+    if (accountId === getActiveAccountId()) return this.disconnect();
+    return enqueue(async () => {
+      if (accountId === getActiveAccountId()) {
+        intentGeneration += 1;
+        return disconnectActive();
+      }
+      // An inactive account has only a mirrored session, deleted while its
+      // authorization can still do so.
+      await mirror.release(accountId);
+      await removeSavedAccount(accountId);
+      return syncAccountStatus();
+    });
   },
 
   async disconnect() {
     intentGeneration += 1;
     await this.initialize();
-    return enqueue(async () => {
-      let cleanupFailed = false;
-      try {
-        await clearSession();
-      } catch {
-        cleanupFailed = true;
-      }
-      // Keep revocation in the same queue as presence writes. Otherwise a
-      // concurrent publish can create a session with credentials about to go.
-      await revokeAuthorization();
-      clearPendingRetry();
-      rateLimitUntil = 0;
-      // An explicit disconnect is also the recovery path for broken auth.
-      // Unlike routine presence clearing, it must not depend on remote cleanup.
-      if (cleanupFailed) {
-        sessionToken = '';
-        lastIntent = null;
-        lastApplicationId = '';
-        lastActivityIdentity = '';
-        lastSentAt = 0;
-        await Promise.all([saveSession(), saveLastIntent()]);
-        await disarmShutdownCleanup().catch(() => {});
-        shutdownCleanup = { state: 'not-armed', reason: '' };
-      }
-      disconnectWarning = cleanupFailed
-        ? 'Disconnected from Discord. The last activity could not be removed and may remain visible until its session expires. You can connect again.'
-        : '';
-      return refreshIdleStatus();
-    });
+    return enqueue(() => disconnectActive());
   },
 
   async publish(intent, applicationId = '', { closing = false } = {}) {
     const generation = ++intentGeneration;
     await this.initialize();
+    // Mirrored accounts update alongside, never delaying the active account.
+    void mirror.publish(intent, applicationId, { closing });
     try {
       return await enqueue(() => (
         intent ? updateSession(intent, applicationId, false, generation) : clearSession({ keepalive: closing })
@@ -441,6 +644,7 @@ export const discordPresence = Object.freeze({
     let intent = null;
     let applicationId = '';
     await this.initialize();
+    void mirror.renew();
     try {
       return await enqueue(() => {
         if (generation !== intentGeneration) return currentStatus;
@@ -467,5 +671,82 @@ export const discordPresence = Object.freeze({
 
   async getSetup() {
     return { clientId: getClientId(), redirectUrl: await getRedirectUrl(), ...getAuthState() };
+  },
+
+  // Called while the popup is open, never on a background wake: at most one
+  // profile read a day, and it never waits on or delays presence.
+  refreshProfile() {
+    if (initialized) refreshActiveProfile();
+  },
+
+  /**
+   * Experimental: also publish to every other saved account. The choice applies
+   * at once, so a publish right after a worker restart already respects it.
+   */
+  setPublishToAllAccounts(enabled) {
+    return mirror.setEnabled(enabled);
+  },
+
+  /**
+   * The Discord user IDs that should show this activity (the active account, and
+   * every saved account while publishing to all), and those that may still have
+   * a session here. ChudPresence Link uses them to choose its local accounts.
+   */
+  accountLists() {
+    const state = getAuthState();
+    const sessions = mirror.sessionAccounts?.() || [];
+    const active = state.authenticated ? getActiveAccountId() : '';
+    if (!active) return { wanted: [], sessions };
+    const others = mirror.isEnabled?.() ? state.accounts.filter(account => account.id !== active).map(account => account.id) : [];
+    return { wanted: [active, ...others], sessions: [...new Set([...(sessionToken ? [active] : []), ...sessions])] };
+  },
+
+  /**
+   * Hand accounts over to ChudPresence Link. Each account's session here is
+   * deleted first: the active one through this write queue, a mirrored one
+   * through the mirror. Returns the accounts whose deletion Discord confirmed;
+   * the rest keep sharing here and must stay off Link.
+   */
+  async handOver(accountIds) {
+    await this.initialize();
+    const released = [];
+    let failed = false;
+    await Promise.all([...new Set(accountIds)].map(async (accountId) => {
+      // Already handed over, or not saved here and so without a session.
+      if (localAccounts.has(accountId) || !hasAccount(accountId)) {
+        localAccounts.add(accountId);
+        released.push(accountId);
+        return;
+      }
+      // Before deleting, so no queued write can recreate the session.
+      localAccounts.add(accountId);
+      try {
+        const wasActive = await enqueue(async () => {
+          if (accountId !== getActiveAccountId()) return false;
+          await clearSession();
+          return true;
+        });
+        if (!wasActive) await mirror.handOver(accountId);
+        released.push(accountId);
+      } catch {
+        localAccounts.delete(accountId);
+        failed = true;
+      }
+    }));
+    if (failed) void mirror.syncAll();
+    return released;
+  },
+
+  /**
+   * Link no longer publishes to these accounts (every account when omitted), and
+   * has confirmed it cleared them. Mirrored accounts share again at once; the
+   * active account does with the next publish.
+   */
+  takeBack(accountIds) {
+    const ids = accountIds === undefined ? [...localAccounts] : accountIds.filter(id => localAccounts.has(id));
+    if (!ids.length) return [];
+    for (const id of ids) localAccounts.delete(id);
+    void mirror.syncAll();
+    return ids;
   },
 });

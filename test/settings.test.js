@@ -16,6 +16,12 @@ test('normalizes missing and invalid settings to defaults', () => {
   });
 });
 
+test('publishing to all accounts is an experimental global setting that starts off', () => {
+  assert.equal(DEFAULT_SETTINGS.publishToAllAccounts, false);
+  assert.equal(normalizeSettings({ publishToAllAccounts: true }).publishToAllAccounts, true);
+  assert.equal(normalizeSettings({ publishToAllAccounts: 'yes' }).publishToAllAccounts, false);
+});
+
 test('global sharing switch controls installed Activities', () => {
   assert.equal(isTrackAllowed({ activityId: 'youtube', playback: { state: 'playing' }, media: { title: 'Video' } }, {
     enabled: false,
@@ -61,10 +67,12 @@ test('applies installed Activity preferences to paused filtering and presence de
     showArtwork: false,
     showTimestamps: false,
     showButtons: false,
+    alternativeDisplay: true,
   }), {
     statusDisplay: 'track',
     showArtwork: false,
     showTimestamps: false,
     showButtons: false,
+    alternativeDisplay: true,
   });
 });

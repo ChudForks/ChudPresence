@@ -129,7 +129,7 @@ export class ActivityRegistry {
 
   candidates(isEligible = () => true) {
     return [...this.entries].flatMap(([tabId, frames]) => [...frames.values()]
-      .filter(entry => isEligible(entry.track, tabId)).map(entry => ({ ...entry, tabId })));
+      .filter(entry => isEligible(entry.track, tabId, entry)).map(entry => ({ ...entry, tabId })));
   }
 
   restoreEntry(tabId, entry) {

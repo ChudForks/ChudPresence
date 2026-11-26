@@ -1,7 +1,15 @@
 // Firefox MV3 uses an event page. Unloading/suspending that page is not evidence
 // that a browsing document closed: never delete a Discord session on its unload.
-// Shared tab/document close handling publishes {closing:true}, which retains the
-// authenticated fetch keepalive deletion and confirmed-deletion token policy.
+// Nothing can be armed for a browser close either: Firefox has no offscreen
+// document or fetchLater, and once it starts to quit it drops every fetch and
+// XMLHttpRequest this extension starts, keepalive or not, including those from
+// tabs.onRemoved, pagehide and this page's own unload. Only sendBeacon still
+// leaves, and it cannot carry Discord's Authorization header.
+// So the deletion has to be sent before the quit begins. Activity pages signal
+// at beforeunload and hold it open briefly (DOCUMENT_UNLOAD_HOLD_MS), and the
+// background publishes {closing:true} at once: see holdUnloadingDocument.
+// Tab and document closes that leave the browser running keep using the shared
+// closing path and its confirmed-deletion token policy.
 const leases = new Set();
 let hostFrame = null;
 
@@ -32,6 +40,9 @@ export async function releaseActivitySandboxDocument(key) {
 }
 
 export function onShutdownCleanup() {}
+// Same signatures as the Chromium module: (accessToken, sessionToken, key) and
+// (key), where the key separates the active account from mirrored accounts.
+// Every account, active or mirrored, relies on the closing paths described above.
 export async function armShutdownCleanup() {
   // No fetchLater/offscreen fallback exists in Firefox. Do not retain tokens in
   // this module or share them with the Activity worker host.

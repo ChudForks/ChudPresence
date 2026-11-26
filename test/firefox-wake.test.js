@@ -196,7 +196,10 @@ test('ordinary Firefox background wake restores active selection and leaves Disc
   assert.equal(harness.wake.activityManager.lastSeen.get('music').get(9).get(0).documentId, sender.documentId);
   assert.equal(harness.requests.some(request => request.url.endsWith('/headless-sessions/delete')), false);
   assert.equal(harness.local.discordHeadlessSession, 'active-discord-session');
-  assert.equal(harness.local.discordAuth.accessToken, 'private-discord-access');
+  // The single-account record from earlier versions is migrated in place.
+  assert.equal(harness.local.discordAuth, undefined);
+  assert.equal(harness.local.discordAccounts.accounts[0].accessToken, 'private-discord-access');
+  assert.equal(harness.local.discordAccounts.activeId, harness.local.discordAccounts.accounts[0].id);
 });
 
 test('Firefox cold tab removal selects another restored live tab without publishing an empty presence', async (t) => {

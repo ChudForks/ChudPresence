@@ -37,6 +37,14 @@ if (isFirefox) {
 }
 export function isBackgroundSuspending() { return backgroundSuspending; }
 
+// Firefox has no offscreen document or fetchLater, and once it starts to quit
+// it drops every request this extension starts: tabs.onRemoved, pagehide and
+// the background page's own unload all arrive too late. A page's beforeunload
+// is the last moment a Discord deletion can still be sent, and only if the page
+// keeps that event open long enough for its message to reach the background.
+// Activity pages do so for this long; zero turns the early signal off.
+export const DOCUMENT_UNLOAD_HOLD_MS = isFirefox ? 80 : 0;
+
 export const USER_SCRIPTS_REQUIRED = isFirefox
   ? 'Set up Activities to get started. Activities need the User Scripts permission to detect playback on sites you approve.'
   : `Allow User Scripts in ${browserName} settings`;

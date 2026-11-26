@@ -137,6 +137,104 @@
         "hideState": {
           "type": "boolean",
           "description": "Omit the second text line, including fallback text and playback markers. Requires extension 2.0.3."
+        },
+        "statusFields": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "app": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            },
+            "artist": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            },
+            "track": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            }
+          },
+          "description": "Status line for each saved Status display choice (app, artist, track) in this report. statusDisplayOverride takes precedence. Requires extension 2.2.0."
+        }
+      }
+    },
+    "alternativeDisplay": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Lines for this Activity's alternative layout, used in place of display while the person has Alternative display on. Each Activity decides what they hold. Fields left out are not taken from display. Requires extension 2.2.0 and settingsUi.alternativeDisplay.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "S",
+          "description": "Replaces the Activity name in Discord's heading, such as Watching <name>."
+        },
+        "details": {
+          "$ref": "#/$defs/text"
+        },
+        "detailsUrl": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "state": {
+          "$ref": "#/$defs/text"
+        },
+        "stateUrl": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "statusDisplayOverride": {
+          "enum": [
+            "name",
+            "details",
+            "state"
+          ],
+          "description": "Per-report status line that takes precedence over the saved display preference. Requires extension 2.0.3."
+        },
+        "hideState": {
+          "type": "boolean",
+          "description": "Omit the second text line, including fallback text and playback markers. Requires extension 2.0.3."
+        },
+        "statusFields": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "app": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            },
+            "artist": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            },
+            "track": {
+              "enum": [
+                "name",
+                "details",
+                "state"
+              ]
+            }
+          },
+          "description": "Status line for each saved Status display choice (app, artist, track) in this report. statusDisplayOverride takes precedence. Requires extension 2.2.0."
+        },
+        "largeText": {
+          "$ref": "#/$defs/text",
+          "description": "Replaces artwork.largeText, the text shown when hovering over the artwork. On a watching card, Discord shows it as a line only when it reads like Season 2, Episode 5, shortened to S2E5. An empty string hides it."
         }
       }
     },
