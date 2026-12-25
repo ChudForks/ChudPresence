@@ -1,5 +1,15 @@
-import { activityCatalogBannerUrl, activityCatalogIconUrl, compareActivityVersions, downloadActivity, fetchCatalog, readCatalogCache } from './core/activity-repository.js';
+import { activityCatalogBannerUrl, activityCatalogIconUrl, downloadActivity, fetchCatalog, readCatalogCache } from './core/activity-repository.js';
 import { requestHostPermissions } from './core/activity-permissions.js';
+import {
+  activityUpdateAccess,
+  activityUpdateAccessGroups,
+  availableActivityUpdates,
+  catalogEntryCompatibility,
+  hasActivityAccessChanges,
+  hasNewActivityAccess,
+  hasNewerCatalogVersion,
+  updateReviewReasons,
+} from './core/activity-updates.js';
 import { activityOptionKey, activityOptionMessage, activityOptionValue, renderActivityOptions, writeActivityOption } from './activity-settings-ui.js';
 import { diagnosticEntryCount, formatDeveloperDiagnostics } from './core/developer-diagnostics.js';
 import { isFirefox, browserName, extensionsPageUrl, USER_SCRIPTS_REQUIRED, USER_SCRIPTS_SETTINGS_HINT, USER_SCRIPTS_UNAVAILABLE, configureUserScriptsDialog, openUserScriptsSettings } from './platform/browser-api.js';
@@ -12,7 +22,6 @@ import {
   validateActivityIcon,
   validateActivityMetadata,
   validateActivitySource,
-  isSupportedActivityApiVersion,
   missingActivityFeatures,
   recommendedActivityExtensionVersion,
   unknownActivityMetadataFields,
@@ -34,6 +43,7 @@ const developerEnabled = document.getElementById('developer-enabled');
 const developerPanel = document.getElementById('developer-panel');
 const userScriptsDialog = document.getElementById('user-scripts-dialog');
 const missingFeaturesDialog = document.getElementById('missing-features-dialog');
+const newAccessDialog = document.getElementById('new-access-dialog');
 const logActivity = document.getElementById('developer-log-activity');
 const logKind = document.getElementById('developer-log-kind');
 const logLevel = document.getElementById('developer-log-level');
@@ -62,8 +72,12 @@ let currentView = 'discover';
 const selectedActivities = new Map();
 const inspectorDisclosures = new Map();
 const pendingQuickActions = new Set();
-// What Install anyway in the missing features dialog runs.
+// What the missing features dialog's buttons run: { proceed, decline }.
 let pendingMissingFeaturesAction = null;
+// What the update review dialog's buttons run, and for which Activity: { id, proceed, decline }.
+let pendingNewAccess = null;
+// Update all while it runs: { queue, total, updated, skipped, failed }.
+let updateRun = null;
 let inspectorRenderKey = '';
 let renderedInspectorId = '';
 let discoverRenderKey = '';
@@ -441,43 +455,234 @@ function missingFeaturesNotice(missing, name) {
 /**
  * Before installing an Activity that runs here without some of its features, say which, and
  * install only when the person chooses to. Install anyway runs `proceed` from its own click,
- * so the browser's permission request still has a user gesture.
+ * so the browser's permission request still has a user gesture. During Update all, `decline`
+ * runs when the person skips it instead, and `step` says how far through the reviews they are.
  */
-function showMissingFeaturesDialog(entry, missing, proceed, { update = false } = {}) {
+function showMissingFeaturesDialog(entry, missing, proceed, { update = false, decline = null, step = '' } = {}) {
   document.getElementById('missing-features-eyebrow').textContent =
-    `Works with ChudPresence ${formatVersion(extensionVersion())}`;
+    `${step ? `${step} · ` : ''}Works with ChudPresence ${formatVersion(extensionVersion())}`;
   document.getElementById('missing-features-title').textContent =
     `Some features need ChudPresence ${formatVersion(missing.recommendedVersion)}`;
   document.getElementById('missing-features-summary').textContent = missingFeaturesSentence(missing, entry.name);
   document.getElementById('missing-features-list').replaceChildren(
     ...(missing.features.length ? [missingFeaturesList(missing)] : []));
   document.getElementById('confirm-missing-features').textContent = update ? 'Update anyway' : 'Install anyway';
-  pendingMissingFeaturesAction = proceed;
+  document.getElementById('cancel-missing-features').textContent = decline ? 'Skip' : 'Not now';
+  pendingMissingFeaturesAction = { proceed, decline };
   if (!missingFeaturesDialog.open) missingFeaturesDialog.showModal();
 }
 
 function compatibilityMessage(entry) {
-  const currentVersion = extensionVersion();
-  if (!isSupportedActivityApiVersion(entry.apiVersion)) return `Requires Activity API v${entry.apiVersion}`;
-  if (entry.minExtensionVersion && compareActivityVersions(currentVersion, entry.minExtensionVersion) < 0) {
-    return `Requires ChudPresence ${formatVersion(entry.minExtensionVersion)} or newer`;
-  }
-  // The catalog loader could not read this entry, so it cannot be installed.
-  if (entry.unsupportedBy !== undefined) return 'Requires a newer version of ChudPresence';
-  return '';
+  return catalogEntryCompatibility(entry, extensionVersion());
 }
 
-function hasNewerCatalogVersion(entry, record) {
-  // Local packages can share a catalog ID, including locally downgraded copies.
-  return Boolean(record && entry.id === record.id && compareActivityVersions(entry.version, record.version) > 0);
+/** What this catalog version can reach that the installed copy cannot, or null when it is not an update. */
+function updateAccess(entry) {
+  const record = installed.find(({ id }) => id === entry?.id);
+  return hasNewerCatalogVersion(entry, record) ? activityUpdateAccess(record, entry) : null;
+}
+
+function accessGroupList(access) {
+  const groups = element('div', 'new-access-groups');
+  for (const group of activityUpdateAccessGroups(access)) {
+    const section = element('div', `new-access-group is-${group.kind} is-${group.change}`);
+    section.append(element('strong', '', group.title));
+    if (group.detail) section.append(element('p', '', group.detail));
+    if (group.items.length) {
+      const list = element('ul', 'new-access-list');
+      for (const item of group.items) list.append(element('li', '', item));
+      section.append(list);
+    }
+    groups.append(section);
+  }
+  return groups;
+}
+
+function browserPromptSentence(access) {
+  return access.sites.length || access.network.length
+    ? `${browserName} may ask you to allow the new websites when you update.` : '';
+}
+
+function isLocalPackage(record) {
+  return !record?.source?.type || record.source.type === 'local';
+}
+
+function accessChangeNotice(entry, access, record) {
+  const added = hasNewActivityAccess(access);
+  const notice = element('div', added ? 'notice limited new-access' : 'notice access-changes');
+  const body = element('div', 'notice-body');
+  body.append(element('p', '', added
+    ? `${formatVersion(entry.version)} asks for more access than your installed ${formatVersion(record.version)}:`
+    : `${formatVersion(entry.version)} needs less access than your installed ${formatVersion(record.version)}:`),
+  accessGroupList(access));
+  const prompt = browserPromptSentence(access);
+  if (prompt) body.append(element('p', 'notice-aside', prompt));
+  notice.append(body);
+  return notice;
+}
+
+/**
+ * The update review dialog. Update runs `proceed` from its own click, so the browser's
+ * permission request still has a user gesture. During Update all, `decline` runs when the
+ * person skips the update instead, and `step` says how far through the reviews they are.
+ */
+function showUpdateReviewDialog(entry, { title, summary, list = [], prompt = '', proceed, decline = null, step = '' }) {
+  const record = installed.find(({ id }) => id === entry.id);
+  document.getElementById('new-access-eyebrow').textContent =
+    `${step ? `${step} · ` : ''}Update ${formatVersion(record?.version || '0.0.0')} → ${formatVersion(entry.version)}`;
+  document.getElementById('new-access-title').textContent = title;
+  document.getElementById('new-access-summary').textContent = summary;
+  document.getElementById('new-access-list').replaceChildren(...list);
+  const promptLine = document.getElementById('new-access-prompt');
+  promptLine.textContent = prompt;
+  promptLine.hidden = !prompt;
+  // Update all moves on to the next review; a card's dialog can open the details instead.
+  document.getElementById('review-new-access').hidden = Boolean(decline);
+  document.getElementById('cancel-new-access').textContent = decline ? 'Skip' : 'Not now';
+  pendingNewAccess = { id: entry.id, proceed, decline };
+  if (!newAccessDialog.open) newAccessDialog.showModal();
+}
+
+/** Before an update changes an Activity's access, list what it adds and gives up. */
+function showNewAccessDialog(entry, access, proceed, options = {}) {
+  const record = installed.find(({ id }) => id === entry.id);
+  const added = hasNewActivityAccess(access);
+  showUpdateReviewDialog(entry, {
+    ...options, proceed,
+    title: added ? `${entry.name} asks for more access` : `${entry.name} changes its access`,
+    summary: [
+      added ? 'This version can reach more than the one you have. Review what changes before you update.'
+        : 'This version needs less access than the one you have.',
+      ...(isLocalPackage(record) ? ['Updating replaces your local package with the catalog version.'] : []),
+    ].join(' '),
+    list: [accessGroupList(access)],
+    prompt: browserPromptSentence(access),
+  });
+}
+
+/** Update all asks before the catalog version replaces a package loaded from the person's own files. */
+function showReplaceLocalDialog(entry, proceed, options = {}) {
+  showUpdateReviewDialog(entry, {
+    ...options, proceed,
+    title: `Replace your local ${entry.name}?`,
+    summary: `Updating replaces the package you loaded from your own files with catalog ${formatVersion(entry.version)}.`,
+  });
+}
+
+function nameList(names) {
+  if (names.length <= 2) return names.join(' and ');
+  if (names.length === 3) return `${names[0]}, ${names[1]}, and ${names[2]}`;
+  return `${names[0]}, ${names[1]}, and ${names.length - 2} more`;
+}
+
+/** Why this update waits for the person's review, or null when it is no longer an update. */
+function reviewReasons(entry) {
+  const record = installed.find(({ id }) => id === entry.id);
+  if (!hasNewerCatalogVersion(entry, record) || compatibilityMessage(entry)) return null;
+  const reasons = updateReviewReasons(record, entry, extensionVersion());
+  // The access dialog already says a local package is replaced.
+  return reasons.includes('access') ? reasons.filter((reason) => reason !== 'local') : reasons;
+}
+
+/**
+ * Update all on the Updates tab. The updates that need no review are applied by the worker
+ * together. Each of the rest then opens its review dialog in turn: Update applies it from that
+ * click and Skip moves on, until none are left. With `reviewOnly`, as when the popup sends the
+ * person here after applying the others, only the reviews run.
+ */
+async function updateAllActivities({ reviewOnly = false } = {}) {
+  if (updateRun) return;
+  const entries = pendingUpdates();
+  const review = entries.filter((entry) => reviewReasons(entry)?.length);
+  const ready = reviewOnly ? [] : entries.filter((entry) => reviewReasons(entry)?.length === 0);
+  if (!review.length && !ready.length) return;
+  updateRun = { queue: review, total: review.length, updated: [], skipped: [], failed: [] };
+  renderUpdateAll();
+  if (ready.length) {
+    setNotice(catalogNotice, `Updating ${nameList(ready.map(({ name }) => name))}…`);
+    try {
+      const result = await extensionMessage({ type: 'ACTIVITY_UPDATE_ALL',
+        updates: ready.map(({ id, version }) => ({ id, version })) });
+      updateRun.updated.push(...result.updated.map(({ name }) => name));
+      updateRun.failed.push(...result.failed);
+    } catch (error) {
+      updateRun.failed.push(...ready.map(({ id, name }) => ({ id, name, error: error.message })));
+    }
+    await refreshInstalled().catch(() => {});
+  }
+  if (review.length) setNotice(catalogNotice, `${review.length} ${review.length === 1 ? 'update needs' : 'updates need'} your review. Each one opens here in turn.`);
+  nextUpdateReview();
+}
+
+function nextUpdateReview() {
+  const run = updateRun;
+  if (!run) return;
+  while (run.queue.length) {
+    const entry = run.queue.shift();
+    const reasons = reviewReasons(entry);
+    // Updated or changed elsewhere since Update all began.
+    if (!reasons?.length) continue;
+    askUpdateReview(entry, reasons, `Review ${run.total - run.queue.length} of ${run.total}`);
+    return;
+  }
+  finishUpdateAll();
+}
+
+function askUpdateReview(entry, reasons, step) {
+  const [reason, ...rest] = reasons;
+  const record = installed.find(({ id }) => id === entry.id);
+  const proceed = () => (rest.length ? askUpdateReview(entry, rest, step) : applyReviewedUpdate(entry));
+  const decline = () => {
+    updateRun?.skipped.push(entry.name);
+    nextUpdateReview();
+  };
+  if (reason === 'access') showNewAccessDialog(entry, activityUpdateAccess(record, entry), proceed, { decline, step });
+  else if (reason === 'local') showReplaceLocalDialog(entry, proceed, { decline, step });
+  else showMissingFeaturesDialog(entry, missingFeatures(entry), proceed, { update: true, decline, step });
+}
+
+// Runs from the dialog's Update click, so the browser's permission request keeps its user gesture.
+function applyReviewedUpdate(entry) {
+  pendingQuickActions.add(entry.id);
+  renderAll();
+  installRepositoryActivity(entry, { stayInView: true, acceptedMissingFeatures: true }).then((outcome) => {
+    pendingQuickActions.delete(entry.id);
+    if (outcome?.ok) updateRun?.updated.push(entry.name);
+    else updateRun?.failed.push({ id: entry.id, name: entry.name, error: outcome?.error || 'Could not update this Activity.' });
+    renderAll();
+    nextUpdateReview();
+  });
+}
+
+function finishUpdateAll() {
+  const run = updateRun;
+  updateRun = null;
+  const failed = run.failed.length === 1 ? `Could not update ${run.failed[0].name}: ${run.failed[0].error}`
+    : run.failed.length ? `Could not update ${nameList(run.failed.map(({ name }) => name))}.` : '';
+  const summary = [
+    run.updated.length ? `Updated ${nameList(run.updated)}.` : '',
+    run.skipped.length ? `Skipped ${nameList(run.skipped)}.` : '',
+    failed,
+  ].filter(Boolean).join(' ');
+  setNotice(catalogNotice, summary || 'No updates were applied.', run.failed.length ? 'error' : run.updated.length ? 'success' : '');
+  renderAll();
+}
+
+function renderUpdateAll() {
+  const button = document.getElementById('update-all');
+  const count = pendingUpdates().length;
+  button.hidden = !count && !updateRun;
+  button.disabled = Boolean(updateRun);
+  button.setAttribute('aria-busy', String(Boolean(updateRun)));
+  button.textContent = updateRun ? 'Updating…' : count === 1 ? 'Update' : 'Update all';
+}
+
+function pendingUpdates() {
+  return availableActivityUpdates(catalog, installed, extensionVersion()).map(({ entry }) => entry);
 }
 
 function refreshCounters() {
-  const installedMap = installedById();
-  const updateCount = catalog?.activities?.filter((entry) => {
-    const record = installedMap.get(entry.id);
-    return !compatibilityMessage(entry) && hasNewerCatalogVersion(entry, record);
-  }).length || 0;
+  const updateCount = pendingUpdates().length;
   document.getElementById('discover-count').textContent = String(catalog?.activities?.length || 0);
   document.getElementById('installed-count').textContent = String(installed.length);
   const updateBadge = document.getElementById('update-count');
@@ -488,6 +693,7 @@ function refreshCounters() {
   setStat('stat-installed', installed.length);
   setStat('stat-active', activeCount);
   document.getElementById('stat-active-card')?.classList.toggle('is-live', activeCount > 0);
+  renderUpdateAll();
   moveTabIndicator();
 }
 
@@ -523,15 +729,7 @@ function actionButton(text, className, action, disabled = false) {
       button.textContent = text;
       // Native browsers blur a disabled button. After its card is refreshed,
       // restore quick-action focus unless the user has moved elsewhere.
-      if (hadFocus && quickId && currentView === actionView && !inspector.classList.contains('is-open')
-          && (!document.activeElement || document.activeElement === document.body || document.activeElement === button)) {
-        const rows = activityRows();
-        const row = rows.find((row) => row.dataset.activityId === quickId) || rows[Math.min(rowIndex, rows.length - 1)];
-        const quickAction = row?.querySelector('.activity-quick-action');
-        const target = quickAction && !quickAction.disabled ? quickAction : row?.querySelector('.activity-select')
-          || document.getElementById(`tab-${currentView}`);
-        target?.focus({ preventScroll: true });
-      }
+      if (hadFocus && quickId) restoreQuickActionFocus({ quickId, rowIndex, actionView, previous: button });
     }
   });
   return button;
@@ -641,7 +839,22 @@ function stateClass(record) {
       : record?.status === 'disabled' || record?.enabled === false ? ' disabled' : '';
 }
 
-function activityRow(entry, state, className = '') {
+// After a card's action, focus returns to that card's action, or to the card that took its
+// place, unless the person has moved elsewhere in the meantime.
+function restoreQuickActionFocus({ quickId, rowIndex, actionView, previous }) {
+  const active = document.activeElement;
+  if (currentView !== actionView || inspector.classList.contains('is-open')
+      || (active && active !== document.body && active !== previous)) return;
+  const rows = activityRows();
+  const row = rows.find((row) => row.dataset.activityId === quickId) || rows[Math.min(rowIndex, rows.length - 1)];
+  const quickAction = row?.querySelector('.activity-quick-action');
+  const target = quickAction && !quickAction.disabled ? quickAction : row?.querySelector('.activity-select')
+    || document.getElementById(`tab-${currentView}`);
+  target?.focus({ preventScroll: true });
+}
+
+/** A card. On the Updates tab, `update` makes its action Update instead of Remove. */
+function activityRow(entry, state, className = '', { update = false } = {}) {
   const row = element('article', 'activity-row');
   row.dataset.activityId = entry.id;
   const button = element('button', 'activity-select');
@@ -677,26 +890,43 @@ function activityRow(entry, state, className = '') {
   details.setAttribute('aria-label', `Details for ${entry.name}`);
   details.addEventListener('click', () => selectActivity(entry.id, { open: true }));
   const record = installed.find(({ id }) => id === entry.id);
-  const compatibility = record ? '' : compatibilityMessage(entry);
-  const quickAction = actionButton(record ? 'Remove' : 'Add',
-    `activity-quick-action ${record ? 'quick-remove' : 'quick-add'}`, async () => {
-      if (pendingQuickActions.has(entry.id)) return;
-      pendingQuickActions.add(entry.id);
-      selectActivity(entry.id);
-      try {
-        if (record) await removeActivity(record, { stayInView: true });
-        else await installRepositoryActivity(entry, { stayInView: true });
-      } finally {
-        pendingQuickActions.delete(entry.id);
-        renderAll();
-      }
-    }, Boolean(compatibility) || pendingQuickActions.has(entry.id));
+  const kind = update && record ? 'update' : record ? 'remove' : 'add';
+  const label = { update: 'Update', remove: 'Remove', add: 'Add' }[kind];
+  const compatibility = kind === 'remove' ? '' : compatibilityMessage(entry);
+  const access = kind === 'update' ? activityUpdateAccess(record, entry) : null;
+  const review = hasActivityAccessChanges(access);
+  const runQuickAction = async () => {
+    if (pendingQuickActions.has(entry.id)) return;
+    pendingQuickActions.add(entry.id);
+    selectActivity(entry.id);
+    try {
+      if (kind === 'remove') await removeActivity(record, { stayInView: true });
+      else await installRepositoryActivity(entry, { stayInView: true });
+    } finally {
+      pendingQuickActions.delete(entry.id);
+      renderAll();
+    }
+  };
+  const quickAction = actionButton(label, `activity-quick-action quick-${kind}`, () => {
+    if (pendingQuickActions.has(entry.id)) return;
+    if (!review) return runQuickAction();
+    selectActivity(entry.id);
+    const actionView = currentView;
+    showNewAccessDialog(entry, access, () => {
+      const rowIndex = activityRows().findIndex((row) => row.dataset.activityId === entry.id);
+      const pending = runQuickAction();
+      renderAll();
+      return pending.then(() => restoreQuickActionFocus({ quickId: entry.id, rowIndex, actionView, previous: quickAction }));
+    });
+  }, Boolean(compatibility) || pendingQuickActions.has(entry.id));
   if (pendingQuickActions.has(entry.id)) {
     quickAction.textContent = 'Working…';
     quickAction.setAttribute('aria-busy', 'true');
   }
-  quickAction.setAttribute('aria-label', `${record ? 'Remove' : 'Add'} ${entry.name}`);
-  quickAction.title = compatibility || `${record ? 'Remove' : 'Add'} ${entry.name}`;
+  const actionName = kind === 'update' ? `Update ${entry.name} to ${formatVersion(entry.version)}` : `${label} ${entry.name}`;
+  quickAction.setAttribute('aria-label', actionName);
+  quickAction.title = compatibility
+    || (review ? `Review how ${entry.name} ${formatVersion(entry.version)} changes its access, then update` : actionName);
   actions.append(details, quickAction);
   const meta = element('span', 'row-meta');
   const apiVersion = element('span', 'row-api', `API v${entry.apiVersion || 1}`);
@@ -765,7 +995,7 @@ function renderInspector() {
     data.matches, data.network, data.pageAccess, data.unsupportedBy, data.minExtensionVersion, data.icon, data.banner, data.catalogSource, data.siteAccess, data.sites,
     data.recommendedExtensionVersion, data.optionalFeatures, data.ignoredFields,
   ], record && [record.version, record.apiVersion, record.matches, record.network, record.enabled, record.status, record.source, record.error,
-    record.compatibilityStatus, record.settings, record.legacySettings, record.settingValues, record.preferences, record.settingsUi], developerEnabled.checked]);
+    record.compatibilityStatus, record.settings, record.settingValues, record.preferences, record.settingsUi], developerEnabled.checked]);
   if (metadataKey === inspectorRenderKey) return;
   rememberInspectorDisclosure();
   inspectorRenderKey = metadataKey;
@@ -830,8 +1060,16 @@ function renderInspector() {
   backdrop.append(...activityArt(data, 'detail-glow', 'detail-ghost'), ...activityBanner(data, 'detail-banner', backdrop));
   overview.append(backdrop, introduction, actions);
   detail.append(overview);
-  if (canUpdate && (!record.source?.type || record.source.type === 'local')) {
+  if (canUpdate && isLocalPackage(record)) {
     detail.append(element('p', 'notice', 'Updating replaces this local package with the catalog version.'));
+  }
+  if (canUpdate && !compatibility) {
+    const access = activityUpdateAccess(record, data);
+    if (hasActivityAccessChanges(access)) detail.append(accessChangeNotice(data, access, record));
+    else {
+      const reads = record.apiVersion === 2 && data.apiVersion === 2 ? ', and reads the same from pages' : '';
+      detail.append(element('p', 'notice success no-new-access', `No access changes. ${formatVersion(data.version)} uses the same websites and network addresses as your installed ${formatVersion(record.version)}${reads}.`));
+    }
   }
   if (compatibility || record?.error || record?.compatibilityStatus) {
     detail.append(element('p', 'notice error', compatibility || record.error || record.compatibilityStatus));
@@ -1031,14 +1269,22 @@ function renderInstalled() {
 
 function renderUpdates() {
   const installedMap = installedById();
-  const pending = (catalog?.activities || []).filter((entry) => {
+  const pending = pendingUpdates();
+  const key = JSON.stringify([Boolean(catalog), pending.map((entry) => {
     const record = installedMap.get(entry.id);
-    return !compatibilityMessage(entry) && hasNewerCatalogVersion(entry, record);
-  });
-  const key = JSON.stringify([Boolean(catalog), pending.map((entry) => [entry, installedMap.get(entry.id).version, pendingQuickActions.has(entry.id)])]);
+    return [entry, record.version, record.apiVersion, record.matches, record.network, record.pageAccess, record.settings,
+      record.source?.type, pendingQuickActions.has(entry.id)];
+  })]);
   if (key === updatesRenderKey) return;
   updatesRenderKey = key;
-  const rows = pending.map((entry) => activityRow(entry, 'Update to ' + formatVersion(entry.version), ' update'));
+  const rows = pending.map((entry) => {
+    const access = updateAccess(entry);
+    return hasNewActivityAccess(access)
+      ? activityRow(entry, `${formatVersion(entry.version)} · New access`, ' update new-access', { update: true })
+      : hasActivityAccessChanges(access)
+        ? activityRow(entry, `${formatVersion(entry.version)} · Less access`, ' update', { update: true })
+        : activityRow(entry, 'Update to ' + formatVersion(entry.version), ' update', { update: true });
+  });
   if (!rows.length) {
     const empty = element('div');
     appendEmpty(empty, catalog ? 'You’re up to date' : 'Check for updates', catalog
@@ -1254,6 +1500,7 @@ async function installPackage(activityPackage) {
   return result;
 }
 
+/** Install or update a catalog Activity. Resolves to { ok } and, when it did not install, the reason. */
 async function installRepositoryActivity(entry, { stayInView = false, acceptedMissingFeatures = false } = {}) {
   try {
     const compatibility = compatibilityMessage(entry);
@@ -1263,10 +1510,10 @@ async function installRepositoryActivity(entry, { stayInView = false, acceptedMi
       const update = installed.some(({ id }) => id === entry.id);
       showMissingFeaturesDialog(entry, missing,
         () => installRepositoryActivity(entry, { stayInView, acceptedMissingFeatures: true }), { update });
-      return;
+      return { ok: false, error: 'Waiting for your choice.' };
     }
     // Request declared site access from this click before downloading the package.
-    if (!await ensureActivityPermissions(requestedActivityOrigins(entry))) return;
+    if (!await ensureActivityPermissions(requestedActivityOrigins(entry))) return { ok: false, error: 'Finish allowing access, then update it again.' };
     setNotice(catalogNotice, `Downloading ${entry.name}…`);
     let activityPackage;
     try {
@@ -1289,20 +1536,24 @@ async function installRepositoryActivity(entry, { stayInView = false, acceptedMi
       if (updatedCompatibility) throw new Error(updatedCompatibility);
       activityPackage = await downloadActivity(entry.id, catalog);
     }
+    const updating = installed.some(({ id }) => id === entry.id);
     const result = await extensionMessage({
       type: 'ACTIVITY_INSTALL',
       activityPackage: { ...activityPackage, sourceType: 'repository' },
     });
-    setNotice(catalogNotice, `${result.name} ${formatVersion(result.version)} installed.`, 'success');
+    setNotice(catalogNotice, updating ? `${result.name} updated to ${formatVersion(result.version)}.`
+      : `${result.name} ${formatVersion(result.version)} installed.`, 'success');
     await refreshInstalled();
-    if (stayInView) return;
+    if (stayInView) return { ok: true };
     selectedActivities.set('installed', entry.id);
     showView('installed');
     setInspectorOpen(true);
     focusInspector();
+    return { ok: true };
   } catch (error) {
     setNotice(catalogNotice, error.message, 'error');
     setLibraryStatus('Activity installation failed', 'error');
+    return { ok: false, error: error.message };
   }
 }
 
@@ -1465,15 +1716,39 @@ async function initialize() {
   }
   document.getElementById('refresh-catalog').addEventListener('click', refreshCatalog);
   document.getElementById('close-user-scripts-dialog').addEventListener('click', () => userScriptsDialog.close());
-  document.getElementById('cancel-missing-features').addEventListener('click', () => missingFeaturesDialog.close());
-  missingFeaturesDialog.addEventListener('close', () => { pendingMissingFeaturesAction = null; });
-  document.getElementById('confirm-missing-features').addEventListener('click', () => {
-    const proceed = pendingMissingFeaturesAction;
-    pendingMissingFeaturesAction = null;
-    missingFeaturesDialog.close();
-    // Run from this click so the browser's permission request keeps its user gesture.
-    proceed?.();
+  // Each dialog's choice is taken before it closes. One closed another way, such as with Esc,
+  // counts as Skip during Update all. The close event arrives after close(), and by then the
+  // dialog may already be open again for the next update.
+  const reviewDialogs = [
+    [missingFeaturesDialog, 'cancel-missing-features', 'confirm-missing-features',
+      () => pendingMissingFeaturesAction, () => { pendingMissingFeaturesAction = null; }],
+    [newAccessDialog, 'cancel-new-access', 'confirm-new-access',
+      () => pendingNewAccess, () => { pendingNewAccess = null; }],
+  ];
+  for (const [dialog, cancelId, confirmId, pending, clear] of reviewDialogs) {
+    const choose = (choice) => {
+      const action = pending()?.[choice];
+      clear();
+      dialog.close();
+      // Run from this click so the browser's permission request keeps its user gesture.
+      action?.();
+    };
+    document.getElementById(cancelId).addEventListener('click', () => choose('decline'));
+    document.getElementById(confirmId).addEventListener('click', () => choose('proceed'));
+    dialog.addEventListener('close', () => {
+      if (dialog.open || !pending()) return;
+      const { decline } = pending();
+      clear();
+      decline?.();
+    });
+  }
+  document.getElementById('review-new-access').addEventListener('click', () => {
+    const id = pendingNewAccess?.id;
+    pendingNewAccess = null;
+    newAccessDialog.close();
+    if (id && activityRows().some((row) => row.dataset.activityId === id)) selectActivity(id, { open: true });
   });
+  document.getElementById('update-all').addEventListener('click', () => { void updateAllActivities(); });
   document.getElementById('open-extension-details').addEventListener('click', async () => {
     try {
       const granted = await openUserScriptsSettings(api);
@@ -1492,7 +1767,8 @@ async function initialize() {
   });
   document.getElementById('inspector-close').addEventListener('click', closeInspector);
   inspector.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !event.defaultPrevented && !userScriptsDialog.open && !missingFeaturesDialog.open) {
+    if (event.key === 'Escape' && !event.defaultPrevented && !userScriptsDialog.open && !missingFeaturesDialog.open
+        && !newAccessDialog.open) {
       event.preventDefault();
       closeInspector();
     }
@@ -1523,7 +1799,7 @@ async function initialize() {
   // "/" jumps to the catalog search from anywhere outside a field.
   document.addEventListener?.('keydown', (event) => {
     if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || currentView !== 'discover'
-        || inspector.classList.contains('is-open') || userScriptsDialog.open || missingFeaturesDialog.open
+        || inspector.classList.contains('is-open') || userScriptsDialog.open || missingFeaturesDialog.open || newAccessDialog.open
         || event.target?.closest?.('input, textarea, select, [contenteditable]')) return;
     event.preventDefault();
     searchInput.focus();
@@ -1569,9 +1845,24 @@ async function initialize() {
   } else {
     setNotice(catalogNotice, 'Connect to the ChudPresence V1 and V2 catalogs, or load an Activity locally in Developer.');
   }
-  const requestedView = new URL(location.href).searchParams.get('view');
+  const requested = new URL(location.href).searchParams;
+  const requestedView = requested.get('view');
   if (['discover', 'installed', 'updates', 'developer'].includes(requestedView)) showView(requestedView);
+  // A suggestion prompt sends the person here to finish adding its Activity.
+  const requestedActivity = requested.get('activity');
+  const showRequestedActivity = () => {
+    if (requestedView !== 'discover' || !catalog?.activities?.some((entry) => entry.id === requestedActivity)) return false;
+    selectActivity(requestedActivity, { open: true });
+    return true;
+  };
+  const shownRequestedActivity = showRequestedActivity();
   await refreshCatalog({ automatic: true });
+  if (requestedActivity && !shownRequestedActivity) showRequestedActivity();
+  // The popup's Update all sends the person here for the updates it left for review.
+  if (requestedView === 'updates' && requested.get('review') === '1') {
+    globalThis.history?.replaceState?.(null, '', 'activities.html?view=updates');
+    void updateAllActivities({ reviewOnly: true });
+  }
 }
 
 initialize().catch((error) => setLibraryStatus(error.message || 'Activity Library could not start.', 'error'));

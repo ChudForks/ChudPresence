@@ -24,6 +24,7 @@
   --icon-book: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 5.5c-1.6-1.2-3.8-1.6-6.25-1.25v10.5c2.45-.35 4.65.05 6.25 1.25 1.6-1.2 3.8-1.6 6.25-1.25V4.25C13.8 3.9 11.6 4.3 10 5.5Zm0 0v10.5'/%3E%3C/svg%3E");
   --icon-plus: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M10 4.75v10.5M4.75 10h10.5'/%3E%3C/svg%3E");
   --icon-minus: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4.75 10h10.5'/%3E%3C/svg%3E");
+  --icon-update: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16 8a6 6 0 0 0-10-3L3 8m0-5v5h5m-4 4a6 6 0 0 0 10 3l3-3m0 5v-5h-5'/%3E%3C/svg%3E");
   --icon-globe: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='10' cy='10' r='7'/%3E%3Cpath d='M3 10h14M10 3c1.9 2.1 2.85 4.43 2.85 7S11.9 14.9 10 17c-1.9-2.1-2.85-4.43-2.85-7S8.1 5.1 10 3Z'/%3E%3C/svg%3E");
   --icon-shield: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 2.75 4.25 4.9v4.55c0 3.55 2.35 6.2 5.75 7.8 3.4-1.6 5.75-4.25 5.75-7.8V4.9Z'/%3E%3Cpath d='m7.5 10 1.75 1.75 3.4-3.6'/%3E%3C/svg%3E");
   --icon-code: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 6.25-3.75 3.75L7 13.75m6-7.5 3.75 3.75L13 13.75'/%3E%3C/svg%3E");
@@ -241,6 +242,16 @@ h1 { margin: 0; font: 800 clamp(52px, 8.4vw, 132px)/1.2 var(--display); letter-s
 .missing-feature-description { color: inherit; }
 .missing-feature-version { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; background: var(--warning-soft); color: var(--warning); font: 600 10.5px/1.6 var(--mono); letter-spacing: .04em; white-space: nowrap; }
 .missing-features-dialog .missing-features-list { margin: -4px 0 6px; }
+/* What an update can reach that the installed version cannot. */
+.new-access-groups { display: grid; gap: 10px; margin-top: 10px; }
+.new-access-group strong { display: block; color: var(--text); font-weight: 650; }
+.new-access-group p { margin: 2px 0 0; }
+.new-access-list { display: grid; gap: 4px; margin: 6px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.new-access-list li::marker { color: var(--warning); }
+.new-access-group.is-removed li::marker { color: var(--green); }
+.new-access-group.is-sites li, .new-access-group.is-network li { font-family: var(--mono); font-size: 12px; }
+.new-access-dialog .new-access-groups { gap: 14px; margin: -4px 0 6px; }
+.new-access-dialog .new-access-list { gap: 2px; }
 #library-feedback, #catalog-notice { margin: 0 0 24px; }
 
 /* Sections. A view rises into place as one piece; new cards then arrive in sequence. */
@@ -251,6 +262,10 @@ h1 { margin: 0; font: 800 clamp(52px, 8.4vw, 132px)/1.2 var(--display); letter-s
 .view-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 30px; }
 .view-heading h2 { margin: 0; font-size: clamp(36px, 5vw, 60px); font-weight: 800; letter-spacing: -.04em; line-height: 1.02; }
 .view-description { margin: 14px 0 0; color: var(--muted); font-size: 15.5px; line-height: 1.6; }
+/* Update all on the Updates tab; reviews then open one at a time. */
+.update-all-button { flex-shrink: 0; gap: 8px; }
+.update-all-button::before { width: 15px; height: 15px; flex-shrink: 0; background: currentColor; -webkit-mask: var(--icon-update) center / contain no-repeat; mask: var(--icon-update) center / contain no-repeat; content: ''; }
+.update-all-button[aria-busy='true']::before { display: none; }
 .view-tag, .eyebrow { display: block; margin-bottom: 14px; color: var(--accent-bright); font: 600 11px/1.4 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
 
 /* Catalog search and layout controls sit in one glass bar. */
@@ -348,6 +363,7 @@ kbd { display: inline-grid; place-items: center; min-width: 22px; min-height: 22
 .row-state.active::before { background: var(--live); animation: live-pulse 2s ease-in-out infinite; }
 .row-state.update { border-color: rgba(255, 197, 107, .36); color: #ffe2b3; }
 .row-state.update::before { background: var(--warning); box-shadow: 0 0 8px var(--warning); }
+.row-state.new-access { border-color: rgba(255, 197, 107, .62); background: rgba(70, 48, 8, .62); }
 .row-state.issue { border-color: rgba(242, 163, 172, .34); color: #ffd2d7; }
 .row-state.issue::before { background: var(--red); }
 .row-state.disabled { color: var(--muted); }
@@ -375,6 +391,8 @@ kbd { display: inline-grid; place-items: center; min-width: 22px; min-height: 22
 .activity-quick-action.quick-remove { border-color: rgba(255, 255, 255, .24); background: rgba(6, 6, 8, .3); color: #fff; font-weight: 650; }
 .activity-quick-action.quick-remove::before { --icon: var(--icon-minus); }
 .activity-quick-action.quick-remove:hover:not(:disabled) { border-color: var(--red-line); background: var(--red-soft); box-shadow: none; color: var(--red); }
+.activity-quick-action.quick-update::before { --icon: var(--icon-update); width: 14px; height: 14px; }
+.activity-quick-action.quick-update:hover:not(:disabled)::before { transform: rotate(180deg); }
 .activity-quick-action[aria-busy='true'] { min-width: 104px; }
 .activity-quick-action[aria-busy='true']::before { display: none; }
 

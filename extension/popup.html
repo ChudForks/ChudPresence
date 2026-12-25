@@ -88,6 +88,19 @@
           <p class="account-notice" id="discord-notice" role="status" hidden></p>
         </section>
 
+        <!-- Activities with newer catalog versions. Update all applies those that change nothing
+             about their access, then opens the Library, which asks about the rest one at a time. -->
+        <section class="setup-card updates-card" id="updates-card" aria-labelledby="updates-title" tabindex="-1" hidden>
+          <span class="updates-icons" id="updates-icons" aria-hidden="true"></span>
+          <span class="row-copy">
+            <strong id="updates-title">Activity updates</strong>
+            <small id="updates-copy"></small>
+            <a class="updates-review" id="updates-review" href="activities.html?view=updates&amp;review=1" target="_blank" rel="noopener" hidden></a>
+            <small class="updates-status" id="updates-status" role="status" hidden></small>
+          </span>
+          <button class="updates-action" id="updates-all" type="button" hidden>Update all</button>
+        </section>
+
         <section class="services-section" aria-labelledby="services-title">
           <div class="section-heading">
             <h2 id="services-title">Activities</h2>
@@ -142,6 +155,20 @@
             <span class="toggle"><input id="publishToAllAccounts" name="publishToAllAccounts" type="checkbox" aria-describedby="publish-all-summary" /><i></i></span>
           </label>
           <p class="account-notice" id="settings-account-notice" role="status" hidden></p>
+        </section>
+
+        <section class="settings-group suggestion-group" aria-labelledby="site-suggestions-title">
+          <label class="setting-row">
+            <span class="setting-icon suggestion-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.7.5 1.1 1.3 1.1 2.2h5c0-.9.4-1.7 1.1-2.2A6 6 0 0 0 12 3Z"/></svg></span>
+            <span class="setting-copy"><strong id="site-suggestions-title">Suggest Activities</strong><small id="site-suggestions-status">Checking suggestions…</small></span>
+            <span class="toggle"><input id="site-suggestions" type="checkbox" aria-labelledby="site-suggestions-title" aria-describedby="site-suggestions-status site-suggestions-disclosure" /><i></i></span>
+          </label>
+          <p class="suggestion-disclosure" id="site-suggestions-disclosure">When this is on, ChudPresence checks the address of every website you visit to see whether an Activity supports it, and offers to add one that does. The check happens inside the extension. The sites you visit are never sent to the developer or anyone else. Your browser asks for access to your data on all websites. Turning this off removes that access; if you added Activities while it was on, your browser asks to keep access to their sites.</p>
+          <div class="suggestion-actions">
+            <button class="small-action" id="site-suggestions-restore" type="button" hidden>Restore access</button>
+            <button class="text-button" id="site-suggestions-unhide" type="button" hidden>Show suggestions again</button>
+          </div>
+          <p class="account-notice suggestion-notice" id="site-suggestions-notice" role="status" hidden></p>
         </section>
 
         <details class="priority-card" id="priority-card">

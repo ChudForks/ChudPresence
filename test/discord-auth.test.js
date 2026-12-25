@@ -20,6 +20,8 @@ function createAuthHarness(expiresIn, { fetchResponse, signalApi = AbortSignal, 
   };
   const session = {};
   const fetches = [];
+  const alarms = new Map();
+  let startup, alarm;
   let requests = 0;
   let now = 1_000_000;
   class DateAt extends Date { static now() { return now; } }
@@ -35,6 +37,12 @@ function createAuthHarness(expiresIn, { fetchResponse, signalApi = AbortSignal, 
     AbortSignal: signalApi,
     URL, URLSearchParams, TextEncoder, Uint8Array, crypto: webcrypto, btoa,
     chrome: {
+      runtime: { onStartup: { addListener(fn) { startup = fn; } } },
+      alarms: {
+        onAlarm: { addListener(fn) { alarm = fn; } },
+        async get(name) { return alarms.get(name); },
+        async create(name, options) { alarms.set(name, options); },
+      },
       storage: { local: storageArea(local), session: storageArea(session) },
       identity: {
         async launchWebAuthFlow({ url }) {
@@ -54,8 +62,10 @@ function createAuthHarness(expiresIn, { fetchResponse, signalApi = AbortSignal, 
     },
   });
   vm.runInContext(`${source}\nglobalThis.authTest = { getAccessToken, getAuthState, revokeAuthorization, discordRequest,
-    authorize, ensureAccountReady, setActiveAccount, removeSavedAccount, getActiveAccountId, hasAccount, refreshAccountProfile };`, context);
-  return { ...context.authTest, local, fetches, elapse(ms) { now += ms; }, get requests() { return requests; } };
+    authorize, ensureAccountReady, setActiveAccount, removeSavedAccount, getActiveAccountId, hasAccount, refreshAccountProfile,
+    registerTokenRenewal, checkAccounts };`, context);
+  return { ...context.authTest, local, fetches, alarms, startup: () => startup(), fire: name => alarm({ name }),
+    elapse(ms) { now += ms; }, get requests() { return requests; } };
 }
 
 // Plain data from the vm realm, for deep comparisons.
@@ -86,6 +96,136 @@ function refreshResponder(extra = () => null) {
     return { ok: true, status: 200, async json() { return {}; } };
   };
 }
+
+test('checks every saved account at startup and six-hour intervals, renewing seven-day tokens two days early', async () => {
+  const day = 86_400_000;
+  const storage = savedAccounts();
+  storage.discordAccounts.accounts[1].expiresAt = 1_000_000 + 8 * day;
+  const h = createAuthHarness(7 * 86400, { storage });
+  h.registerTokenRenewal();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.alarms.get('discord-oauth-check').periodInMinutes, 360);
+  assert.equal(h.requests, 1);
+  h.elapse(5 * day - 1);
+  await h.startup();
+  assert.equal(h.requests, 1);
+  h.elapse(1);
+  await Promise.all([h.fire('discord-oauth-check'), h.startup()]);
+  assert.equal(h.requests, 2);
+  h.elapse(day);
+  await h.startup();
+  assert.equal(h.requests, 3);
+  assert.equal(h.fetches[2].body.get('refresh_token'), 'alt-refresh');
+  assert.equal(h.getActiveAccountId(), 'main');
+  assert.ok(h.fetches.every(request => request.url === 'https://discord.com/api/v10/oauth2/token'));
+});
+
+test('short lifetimes use a proportional renewal window across worker wakes', async () => {
+  const first = createAuthHarness(3600);
+  await first.getAccessToken();
+  const next = createAuthHarness(3600, { storage: first.local });
+  next.elapse(2_399_999);
+  await next.checkAccounts();
+  assert.equal(next.requests, 0);
+  next.elapse(1);
+  await next.checkAccounts();
+  assert.equal(next.requests, 1);
+});
+
+test('only invalid_grant requires reconnect, survives restart and clears on sign-in to the same account', async () => {
+  const storage = savedAccounts();
+  const h = createAuthHarness(3600, { storage, fetchResponse(url, options) {
+    const error = options.body.get('refresh_token') === 'main-refresh' ? 'invalid_grant' : 'invalid_client';
+    return { ok: false, status: 400, async json() { return { error, error_description: 'private-secret' }; } };
+  } });
+  await h.checkAccounts();
+  assert.equal(h.getAuthState().authenticated, false);
+  assert.equal(h.getAuthState().accounts[0].reconnectRequired, true);
+  assert.equal(h.getAuthState().accounts[1].reconnectRequired, undefined);
+  assert.equal(h.getAuthState().accounts[1].refreshError, 'invalid_client');
+  assert.doesNotMatch(JSON.stringify(h.getAuthState()), /private-secret|main-refresh/);
+  assert.equal(h.alarms.size, 0);
+  const next = createAuthHarness(3600, { storage, fetchResponse(url) {
+    return { ok: true, async json() { return url.endsWith('/oauth2/token')
+      ? { access_token: 'new', refresh_token: 'rotated', expires_in: 3600 } : { sub: 'main' }; } };
+  } });
+  await assert.rejects(next.getAccessToken(), /Reconnect/);
+  await next.checkAccounts();
+  assert.equal(next.requests, 0);
+  await next.authorize();
+  assert.equal(await next.getAccessToken(), 'new');
+  assert.equal(next.getAuthState().accounts.length, 2);
+  assert.equal(next.getAuthState().accounts[0].reconnectRequired, undefined);
+});
+
+test('temporary failures back off for five retries, respect Retry-After and leave valid access usable', async () => {
+  const storage = savedAccounts();
+  storage.discordAccounts.accounts.pop();
+  storage.discordAccounts.accounts[0].expiresAt = 1_000_000 + 3600000;
+  let attempts = 0;
+  const h = createAuthHarness(3600, { storage, fetchResponse() {
+    attempts++;
+    if (attempts === 1) return { ok: false, status: 429, async json() { return { retry_after: 120 }; } };
+    if (attempts === 2) throw new TypeError('Offline');
+    return { ok: false, status: 503, async json() { return {}; } };
+  } });
+  h.alarms.set('discord-oauth-check', {});
+  h.registerTokenRenewal();
+  await h.startup();
+  let now = 1_000_000;
+  const key = 'discord-oauth-retry:main';
+  assert.equal(h.alarms.get(key).when, now + 120_000);
+  assert.equal(await h.getAccessToken(), 'main-access');
+  for (let i = 0; i < 5; i++) {
+    const { when } = h.alarms.get(key);
+    assert.ok(when - now >= 30000 * 2 ** i);
+    await h.startup();
+    assert.equal(attempts, i + 1);
+    h.elapse(when - now);
+    now = when;
+    h.alarms.delete(key);
+    await h.fire(key);
+  }
+  assert.equal(attempts, 6);
+  assert.equal(h.alarms.has(key), false);
+  assert.equal(h.getAuthState().authenticated, true);
+});
+
+test('a late scheduled refresh cannot invalidate a newer interactive sign-in', async () => {
+  const storage = savedAccounts();
+  storage.discordAccounts.accounts.pop();
+  let finish;
+  const h = createAuthHarness(3600, { storage, fetchResponse(url, options) {
+    if (options.body?.get('grant_type') === 'refresh_token') return new Promise(resolve => { finish = resolve; });
+    return { ok: true, async json() { return url.endsWith('/oauth2/token')
+      ? { access_token: 'fresh', refresh_token: 'new-refresh', expires_in: 3600 } : { sub: 'main' }; } };
+  } });
+  const pending = h.checkAccounts();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.authorize();
+  finish({ ok: false, status: 400, async json() { return { error: 'invalid_grant' }; } });
+  await pending;
+  assert.equal(await h.getAccessToken(), 'fresh');
+  assert.equal(storage.discordAccounts.accounts[0].refreshToken, 'new-refresh');
+});
+
+test('a failed proactive renewal resumes after restart and uses the replacement token on the next exchange', async () => {
+  const storage = savedAccounts();
+  storage.discordAccounts.accounts.pop();
+  const first = createAuthHarness(3600, { storage, fetchResponse() { throw new TypeError('Offline'); } });
+  await first.checkAccounts();
+  const next = createAuthHarness(3600, { storage, fetchResponse: refreshResponder(() =>
+    ({ ok: true, async json() { return { access_token: 'access', refresh_token: 'rotated', expires_in: 3600 }; } })) });
+  await next.checkAccounts();
+  assert.equal(next.requests, 0);
+  assert.ok(next.alarms.has('discord-oauth-retry:main'));
+  next.elapse(40_000);
+  await next.checkAccounts('main');
+  assert.equal(storage.discordAccounts.accounts[0].retries, 0);
+  const restarted = createAuthHarness(3600, { storage });
+  await restarted.getAccessToken(true);
+  assert.equal(restarted.fetches[0].body.get('refresh_token'), 'rotated');
+});
 
 test('derives the OAuth callback from this Chromium extension identity', () => {
   assert.equal(discordRedirectUrl({

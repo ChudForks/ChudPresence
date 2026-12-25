@@ -9,7 +9,7 @@
 .setup-intro > p { margin: 14px 0 0; color: var(--muted); font-size: 17px; }
 .setup-wizard { overflow: hidden; border: 1px solid var(--line-strong); border-radius: 34px; background: rgba(16, 16, 21, .7); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); box-shadow: var(--shadow-float); }
 .setup-navigation { position: relative; border-bottom: 1px solid var(--line); }
-.setup-navigation ol { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 12px 20px; list-style: none; }
+.setup-navigation ol { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 12px 20px; list-style: none; }
 .setup-nav { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; min-height: 42px; padding: 8px; border: 0; border-radius: 99px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 650; cursor: pointer; }
 .setup-nav:hover { background: rgba(255, 255, 255, .08); color: #fff; }
 .setup-nav.is-active { background: #fff; color: var(--cta-ink); }
@@ -57,6 +57,14 @@
 .example-toggle { display: block; flex-shrink: 0; width: 28px; height: 16px; padding: 3px; border: 1px solid transparent; border-radius: 20px; background: var(--toggle-on); }
 .example-toggle::before { display: block; width: 8px; height: 8px; margin-left: auto; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px #0005; content: ''; }
 .panel-action { min-height: 46px; margin-bottom: 16px; padding-inline: 24px; font-size: 14px; }
+/* Activity suggestions: what turning them on means, before the button. */
+.suggestion-facts { display: grid; gap: 10px; margin: 12px 0 0; padding-left: 17px; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.suggestion-facts li { padding-left: 5px; }
+.suggestion-facts li::marker { color: var(--accent-bright); }
+.suggestion-facts strong { color: var(--text-soft); }
+.setup-panel .suggestion-feedback[data-tone='success'] { color: var(--green); }
+.setup-panel .suggestion-feedback[data-tone='error'], .setup-panel .suggestion-feedback[data-tone='warning'] { color: var(--warning); }
+#suggest-restore { margin-bottom: 14px; }
 .setup-panel .step-hint { margin: 0 0 12px; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
 .setup-panel .step-hint:empty { display: none; }
 .connection-card { display: flex; align-items: center; justify-content: center; gap: 17px; height: 92px; margin-bottom: 22px; border: 1px solid var(--line); border-radius: 20px; background: var(--surface-sunken); }

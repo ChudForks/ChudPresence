@@ -134,23 +134,6 @@ test('an Activity can leave out presence options it never uses', () => {
     ['activity-settings activity-settings-activity', 'setting-status'], 'no empty presence group is drawn');
 });
 
-test('an Activity’s legacy switch is drawn as the presence option alone, which says it sets both', () => {
-  const crunchyroll = { id: 'crunchyroll', name: 'Crunchyroll', enabled: true,
-    settings: [{ id: 'displayOrder', type: 'select', label: 'Display order', default: 'series',
-      options: [{ label: 'Series', value: 'series' }] }],
-    legacySettings: [{ id: 'showArtwork', label: 'Show artwork' }],
-    settingsUi: { hiddenOptions: ['showArtwork', 'showButtons'] }, preferences: { showArtwork: false } };
-  const artwork = builtInActivitySettings(crunchyroll).find((setting) => setting.id === 'showArtwork');
-  assert.equal(artwork.description, 'Cover art or thumbnail; off shows the logo. Also sets Crunchyroll’s own Show artwork switch');
-  const panel = renderActivityOptions({ document, activity: crunchyroll });
-  assert.deepEqual(controls(panel).map(activityOptionKey).sort(), ['preference:showArtwork', 'preference:showPaused',
-    'preference:showTimestamps', 'preference:statusDisplay', 'setting:displayOrder'],
-  'a hidden option that stands in for the legacy switch is still shown, and no second artwork switch is drawn');
-  assert.equal(control(panel, 'preference:showArtwork').checked, false);
-  assert.equal(builtInActivitySettings({ name: 'YouTube' }).find((setting) => setting.id === 'showArtwork').description,
-    'Cover art or thumbnail; off shows the logo');
-});
-
 test('controls read back as typed values and the matching worker message', () => {
   const panel = renderActivityOptions({ document, activity: jellyfin });
   const read = (key, change) => { const item = control(panel, key); change(item); return readActivityOption(item); };

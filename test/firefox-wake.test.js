@@ -77,7 +77,7 @@ async function wakeHarness(t, { secondTab = false, ageMs = 0, snapshotFailures =
     tabs: { onRemoved: event(), onUpdated: event(), onActivated: event(), onDetached: event(), onAttached: event(), onReplaced: event(), async query() { return []; },
       async get() { return { id: 9, url: sender.url }; }, async sendMessage() {} },
     windows: { onFocusChanged: event(), onRemoved: event(), async getAll() { return []; } },
-    alarms: { async create() {}, onAlarm: event() }, action: { setTitle() {} },
+    alarms: { async get(name) { return { name }; }, async create() {}, onAlarm: event() }, action: { setTitle() {} },
     userScripts: { async getScripts() { return []; }, async configureWorld() {},
       async register() {}, async update() {}, async unregister() {}, async execute() { return []; } },
   };
@@ -90,7 +90,8 @@ async function wakeHarness(t, { secondTab = false, ageMs = 0, snapshotFailures =
   const files = ['platform/browser-api.js', 'platform/migration.js', 'platform/activity-session.js',
     'core/activity.js', 'core/activity-priority.js', 'core/activity-registry.js', 'core/foreground.js', 'core/activity-manager.js', 'core/activity-restore.js',
     'core/default-activity.js', 'core/tab-lifecycle.js', 'core/presence.js', 'core/presence-clear-delay.js',
-    'core/settings.js', 'platform/presence-publisher.js', 'core/branding.js', 'core/activity-validator.js', 'config.js'];
+    'core/settings.js', 'platform/presence-publisher.js', 'core/branding.js', 'core/activity-validator.js', 'config.js',
+    'core/activity-repository.js', 'core/site-suggestions.js'];
   const bindings = Object.assign({}, ...await Promise.all(files.map(file => import(pathToFileURL(path.join(staged, file))))));
   local.discordAuthClientId = bindings.DISCORD_CLIENT_ID;
   local.discordAuth = { accessToken: 'private-discord-access', refreshToken: 'private-discord-refresh', expiresAt: Date.now() + 3600000 };

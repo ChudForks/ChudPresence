@@ -12,6 +12,7 @@ Share what you’re watching, listening to, or doing through customizable Activi
 ## Features
 
 - Discover and manage Activities in the built-in Activity Library.
+- Optionally get a prompt to add the Activity for a supported site you visit.
 - See a local preview of detected playback before connecting Discord.
 - Optionally publish your activity to Discord.
 - Pair with ChudPresence Link for local Discord RPC and selective service settings sync with your phone.
@@ -69,6 +70,12 @@ Changes made in Link or on a linked device update the current activity through a
 Syncing **Playback progress** uses the browser's existing timer behavior: on shows media progress; off keeps the continuous app timer, including while paused.
 
 **Unlink browser** releases local publishing and removes this browser's pairing. If Link is offline, remove the browser in the desktop app as well to revoke that token. The sharing switch in Settings controls presence on both transports. While local RPC is active, **Disconnect fallback** disconnects only the headless account.
+
+## Activity suggestions
+
+**Settings → Suggest Activities**, also offered in the setup guide, is off by default. When it is on, ChudPresence checks the address of every HTTPS site you open in the selected tab against the Activity catalog saved in your browser. When an Activity you have not installed supports the site, a prompt on the page offers **Add Activity**, **Don’t show again** for that site, and a close button. Each site is offered once per browser session. The check happens in the extension, and the sites you visit are not sent anywhere. While suggestions are on, the catalog refreshes about once a day on a timer, so newly added Activities are suggested too.
+
+Turning suggestions on asks your browser for optional access to all HTTPS websites, and turning them off removes it. If an Activity you added while suggestions were on loses its website access, Settings offers **Restore access**. **Show suggestions again** clears the sites you hid. See [Privacy](PRIVACY.md#activity-suggestions-optional) for details.
 
 ## Activity priority
 

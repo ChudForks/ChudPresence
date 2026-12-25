@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const [guideSource, source, html] = await Promise.all([
+const [guideSource, suggestionsSource, source, html] = await Promise.all([
   readFile(new URL('../extension/setup-guide.js', import.meta.url), 'utf8'),
+  readFile(new URL('../extension/site-suggestions-ui.js', import.meta.url), 'utf8'),
   readFile(new URL('../ChudPresence-Firefox/extension/welcome.js', import.meta.url), 'utf8'),
   readFile(new URL('../ChudPresence-Firefox/extension/welcome.html', import.meta.url), 'utf8'),
 ]);
@@ -27,8 +28,13 @@ async function welcome({ allowed = false, installed = [], authenticated = false,
   const tabs = [];
   const state = { allowed, installed, authenticated, linked, grant: true, stateError: '', restoreError: '', discordError: '', storageError: '' };
   const api = {
-    runtime: { async sendMessage({ type }) {
+    runtime: { async sendMessage({ type, enabled }) {
       calls.push(type);
+      if (type.startsWith('SITE_SUGGESTION')) {
+        if (type === 'SITE_SUGGESTIONS_SET') state.suggestionsOn = enabled;
+        return { ok: true, result: { enabled: state.suggestionsOn === true, access: state.suggestionsOn === true, hiddenSites: [],
+          catalogReady: true, accessMissing: [], missingOrigins: [] } };
+      }
       if (type === 'ACTIVITY_LIBRARY_STATE') {
         if (state.stateError) throw new Error(state.stateError);
         return { ok: true, result: { userScriptsPermission: state.allowed, installed: structuredClone(state.installed) } };
@@ -45,6 +51,10 @@ async function welcome({ allowed = false, installed = [], authenticated = false,
       return { ok: true, setup: { authenticated: state.authenticated }, delivery: { link: { paired: state.linked } } };
     } },
     permissions: { request(query) {
+      if (query.origins) {
+        calls.push(`origins:${query.origins.join(',')}`);
+        return Promise.resolve(state.grant === true);
+      }
       assert.deepEqual(Array.from(query.permissions), ['userScripts']);
       assert.equal(query.origins, undefined, 'script permission must be requested separately from site permissions');
       calls.push('permission');
@@ -65,6 +75,7 @@ async function welcome({ allowed = false, installed = [], authenticated = false,
     openUserScriptsSettings: api => api.permissions.request({ permissions: ['userScripts'] }),
   });
   vm.runInContext(guideSource.replace(/^export /gm, ''), context);
+  vm.runInContext(`const SITE_SUGGESTION_ORIGINS = ['https://*/*'];\n${suggestionsSource.replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '')}`, context);
   vm.runInContext(source.replace(/^import .*;\r?\n/gm, ''), context);
   await flush();
   return { elements, state, calls, writes, tabs, location,
@@ -197,6 +208,9 @@ test('the Firefox wizard stays on the permission panel while enabling and can co
   await ui.click('setup-next');
   assert.equal(ui.elements.get('setup-next').textContent, 'Use local preview');
   await ui.click('setup-next');
+  assert.equal(ui.elements.get('setup-wizard').attributes.get('data-step'), 'suggest');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Skip for now');
+  await ui.click('setup-next');
   assert.equal(ui.elements.get('finish-setup').hidden, false);
   assert.equal(ui.elements.get('setup-next').hidden, true);
   assert.equal(ui.calls.includes('CONNECT_DISCORD'), false);
@@ -205,6 +219,7 @@ test('the Firefox wizard stays on the permission panel while enabling and can co
   assert.equal(ui.elements.get('setup-wizard').attributes.get('data-step'), 'activity');
   assert.equal(ui.elements.get('finish-setup').disabled, true);
   assert.doesNotMatch(ui.elements.get('activity-description').textContent, /ready to try/);
+  await ui.click('setup-back');
   await ui.click('setup-back');
   await ui.click('setup-back');
   assert.equal(ui.elements.get('setup-next').disabled, true);
@@ -216,7 +231,7 @@ test('the Firefox wizard updates Discord navigation after sign-in without taking
   await ui.click('setup-nav-discord');
   await ui.click('connect-discord');
   assert.equal(ui.elements.get('setup-wizard').attributes.get('data-step'), 'discord');
-  assert.equal(ui.elements.get('setup-next').textContent, 'Try your first Activity');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Continue');
   assert.equal(ui.elements.get('discord-title').focusCalls.length, 1);
   assert.equal(ui.elements.get('discord-title').scrollCalls.length, 1);
   assert.match(ui.elements.get('finish-description').textContent, /sharing connection is ready/);
@@ -231,7 +246,7 @@ test('the Firefox wizard recognizes an existing paired Link sharing route', asyn
   const ui = await welcome({ allowed: true, installed: [readyYouTube], linked: true });
   await ui.click('setup-nav-discord');
   assert.equal(ui.elements.get('discord-state').textContent, 'Optional');
-  assert.equal(ui.elements.get('setup-next').textContent, 'Try your first Activity');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Continue');
   assert.equal(ui.elements.get('setup-nav-discord').classList.values.has('is-complete'), true);
   assert.match(ui.elements.get('finish-description').textContent, /sharing connection is ready/);
   ui.state.linked = false;
@@ -265,6 +280,21 @@ test('a paired Link does not overwrite a failed Discord sign-in with a success m
   assert.match(ui.elements.get('discord-feedback').textContent, /Sign-in cancelled/);
   await ui.focus();
   assert.match(ui.elements.get('discord-feedback').textContent, /Sign-in cancelled/);
-  assert.equal(ui.elements.get('setup-next').textContent, 'Try your first Activity');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Continue');
   assert.match(ui.elements.get('finish-description').textContent, /sharing connection is ready/);
+});
+
+test('the Firefox suggestions step discloses the all-sites check and turns on from one click', async () => {
+  const step = html.slice(html.indexOf('id="suggest-step"'), html.indexOf('id="activity-step"'));
+  assert.match(step, /Every website you visit is checked/);
+  assert.match(step, /never sent to the developer or to anyone else/);
+  const ui = await welcome({ allowed: true, installed: [readyYouTube] });
+  await ui.click('setup-nav-suggest');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Skip for now');
+  const before = ui.calls.length;
+  await ui.click('suggest-toggle');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(ui.calls.slice(before), ['SITE_SUGGESTIONS_PENDING', 'origins:https://*/*', 'SITE_SUGGESTIONS_SET']);
+  assert.equal(ui.elements.get('suggest-state').textContent, 'On');
+  assert.equal(ui.elements.get('setup-next').textContent, 'Try your first Activity');
 });

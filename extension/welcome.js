@@ -1,5 +1,6 @@
 import { browserApi as api, browserName, extensionsPageUrl, configureBrowserLabels, USER_SCRIPTS_SETTINGS_HINT, FIREFOX_ONBOARDING_KEY, openUserScriptsSettings } from './platform/browser-api.js';
 import { createSetupGuide } from './setup-guide.js';
+import { createSiteSuggestionControl } from './site-suggestions-ui.js';
 
 configureBrowserLabels(document);
 const get = id => document.getElementById(id);
@@ -7,6 +8,20 @@ const enableButton = get('enable-activities');
 const discordButton = get('connect-discord');
 const finishButton = get('finish-setup');
 const guide = createSetupGuide(document);
+const suggestions = createSiteSuggestionControl({
+  api,
+  send: request,
+  toggle: get('suggest-toggle'),
+  status: get('suggest-status'),
+  notice: get('suggest-feedback'),
+  restore: get('suggest-restore'),
+  onState(state) {
+    const on = state?.enabled === true;
+    get('suggest-state').textContent = on ? 'On' : 'Optional';
+    get('suggest-step').classList.toggle('is-complete', on);
+    guide.update({ suggestionsOn: on });
+  },
+});
 let scriptsAllowed = false;
 let activityReady = false;
 let opening = false;
@@ -27,6 +42,12 @@ async function message(type) {
   const response = await api.runtime.sendMessage({ type });
   if (!response?.ok) throw new Error(response?.error || 'ChudPresence could not check your setup. Reload this page to try again.');
   return response;
+}
+
+async function request(body) {
+  const response = await api.runtime.sendMessage(body);
+  if (!response?.ok) throw new Error(response?.error || 'ChudPresence could not update this setting. Reload this page to try again.');
+  return response.result;
 }
 
 function renderFinishDescription() {
@@ -179,9 +200,11 @@ finishButton.addEventListener('click', async () => {
 
 window.addEventListener('focus', () => {
   void refreshSetup();
+  void suggestions.refresh();
   if (!connecting) void message('GET_DISCORD_SETUP').then(renderDiscord).catch(() => {});
 });
 void refreshSetup();
+void suggestions.refresh();
 void message('GET_DISCORD_SETUP').then(renderDiscord).catch(error => {
   discordButton.disabled = false;
   discordButton.textContent = 'Connect Discord';

@@ -6,6 +6,7 @@ import {
 import { ActivityRegistry } from './core/activity-registry.js';
 import { createForegroundTracker } from './core/foreground.js';
 import { ActivityManager, sanitizeDiagnosticValue } from './core/activity-manager.js';
+import { applyActivityUpdates } from './core/activity-bulk-update.js';
 import { registerActivityRestoreHandlers } from './core/activity-restore.js';
 import {
   ensureBundledYouTubeInstalled,
@@ -26,6 +27,10 @@ import {
 } from './core/settings.js';
 import { presencePublisher } from './platform/presence-publisher.js';
 import { EXTENSION_NAME } from './core/branding.js';
+import { downloadActivity, fetchCatalog, readCatalogCache } from './core/activity-repository.js';
+import {
+  createSiteSuggestions, SITE_SUGGESTION_ACTION, SITE_SUGGESTION_CATALOG_ALARM, SITE_SUGGESTION_MESSAGES,
+} from './core/site-suggestions.js';
 
 registerOnboarding(browserApi);
 
@@ -105,6 +110,26 @@ function ensureDefaultYouTube() {
   }).finally(() => { defaultInstallPromise = null; });
   return defaultInstallPromise;
 }
+// Opt-in Activity suggestions for the site in the selected tab (core/site-suggestions.js).
+const siteSuggestions = createSiteSuggestions({
+  api: chrome,
+  readCatalog: readCatalogCache,
+  refreshCatalog: () => fetchCatalog({ force: true }),
+  async loadRecords() {
+    await ensureActivityReady();
+    return activityManager.load();
+  },
+  downloadPackage: downloadActivity,
+  async installPackage(activityPackage) {
+    const result = await activityManager.install(activityPackage);
+    presencePublisher.inventoryChanged?.();
+    schedulePublish();
+    return result;
+  },
+  openLibrary: id => chrome.tabs.create({
+    url: chrome.runtime.getURL(`activities.html?view=discover&activity=${encodeURIComponent(id)}`),
+  }),
+});
 let settings = { ...DEFAULT_SETTINGS };
 let delivery = presencePublisher.status();
 let pushTimer = 0;
@@ -392,6 +417,16 @@ async function handleActivityLibraryMessage(message) {
     schedulePublish();
     return result;
   }
+  if (message.type === 'ACTIVITY_UPDATE_ALL') {
+    const result = await applyActivityUpdates(message.updates, {
+      manager: activityManager, extensionVersion: chrome.runtime.getManifest().version,
+    });
+    if (result.updated.length) {
+      presencePublisher.inventoryChanged?.();
+      schedulePublish();
+    }
+    return result;
+  }
   if (message.type === 'ACTIVITY_REMOVE') {
     await defaultInstallPromise?.catch(() => {});
     const removed = await activityManager.remove(message.id);
@@ -530,11 +565,35 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  // A button on a suggestion prompt, from the content script that drew it on a page.
+  if (message?.type === SITE_SUGGESTION_ACTION) {
+    if (sentByExtensionPage || typeof sender.tab?.id !== 'number') {
+      sendResponse({ ok: false, error: 'Only a suggestion prompt on a page can send this.' });
+      return false;
+    }
+    siteSuggestions.handleAction(message, sender)
+      .then(result => sendResponse({ ok: true, result }))
+      .catch(error => sendResponse({ ok: false, error: error.message || 'ChudPresence could not add this Activity.' }));
+    return true;
+  }
+
+  if (SITE_SUGGESTION_MESSAGES.includes(message?.type)) {
+    if (!sentByExtensionPage) {
+      sendResponse({ ok: false, error: 'Activity suggestion settings are only available on extension pages.' });
+      return false;
+    }
+    siteSuggestions.handlePageMessage(message)
+      .then(result => sendResponse({ ok: true, result }))
+      .catch(error => sendResponse({ ok: false, error: error.message || 'Could not update Activity suggestions.' }));
+    return true;
+  }
+
   const libraryMessage = [
     'ACTIVITY_LIBRARY_STATE',
     'ACTIVITY_SET_PRIORITY',
     'ACTIVITY_BANNER',
     'ACTIVITY_INSTALL',
+    'ACTIVITY_UPDATE_ALL',
     'ACTIVITY_REMOVE',
     'ACTIVITY_RELOAD',
     'ACTIVITY_SET_ENABLED',
@@ -699,6 +758,9 @@ function handleTabUpdated(tabId, changeInfo) {
   }
 }
 chrome.tabs.onUpdated.addListener(handleTabUpdated);
+// Suggestions read only the selected tab's address, and only while the mode is on.
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => { void siteSuggestions.handleTabUpdated(tabId, changeInfo, tab); });
+chrome.tabs.onActivated.addListener(info => { void siteSuggestions.handleTabActivated(info); });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
@@ -714,6 +776,10 @@ function handleAlarm(alarm) {
   }
   if (alarm.name === ACTIVITY_PRUNE_ALARM) {
     activityManager.pruneStale().catch(() => {});
+    return;
+  }
+  if (alarm.name === SITE_SUGGESTION_CATALOG_ALARM) {
+    void siteSuggestions.handleAlarm(alarm).catch(() => {});
     return;
   }
   if (alarm.name !== 'discord-presence-renew') return;
@@ -742,6 +808,7 @@ chrome.alarms.onAlarm.addListener(handleAlarm);
 
 chrome.permissions?.onRemoved?.addListener(() => {
   activityManager.restoreAll().catch(() => {});
+  void siteSuggestions.handlePermissionsRemoved().catch(() => {});
 });
 
 chrome.permissions?.onAdded?.addListener(() => {
@@ -751,6 +818,8 @@ chrome.permissions?.onAdded?.addListener(() => {
   // Finish a server the popup started enabling if the permission prompt closed it.
   ensureActivityReady().then(() => activityManager.completePendingSites())
     .then(added => { if (added.length) void publishCurrentActivity(); }).catch(() => {});
+  // Finish turning on suggestions if the browser closed the popup during its request.
+  void siteSuggestions.handlePermissionsAdded().catch(() => {});
 });
 
 chrome.alarms.create(ACTIVITY_PRUNE_ALARM, { delayInMinutes: 0.5, periodInMinutes: 0.5 });
@@ -778,6 +847,7 @@ presencePublisher.configureLink?.({
 // independently of Discord initialization so a network/auth failure cannot
 // prevent installed Activities from resuming.
 ensureActivityReady().then(() => activityManager.restoreAll()).then(ensureDefaultYouTube).catch(() => {});
+void siteSuggestions.startup().catch(() => {});
 presencePublisher.initialize().then(() => {
   delivery = presencePublisher.status();
 }).catch(() => {});

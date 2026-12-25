@@ -24,11 +24,6 @@ import {
   normalizeActivityPreferences,
   rejectReservedActivitySettings,
 } from './activity-settings.js';
-import {
-  foldLegacyPresenceSettings,
-  foldStoredLegacySettings,
-  legacyPresenceSettings,
-} from './activity-legacy-settings.js';
 import { ACTIVITY_REPOSITORY, compareActivityVersions, getActivityRepository } from './activity-repository.js';
 import { gateActivityV2Snapshot } from './activity-v2-page.js';
 import { activityV2ScriptDefinition } from './activity-v2-runtime.js';
@@ -920,8 +915,6 @@ export class ActivityManager {
       const result = await this.api.storage.local.get(STORAGE_KEY);
       const value = result?.[STORAGE_KEY];
       this.records = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-      // Activities installed before 2.2.0 may still repeat a presence option; give it one switch.
-      foldStoredLegacySettings(this.records);
       await restoreActivitySession(this);
       return this.records;
     })();
@@ -964,10 +957,6 @@ export class ActivityManager {
           ? `Requires ChudPresence v${record.metadata.minExtensionVersion} or newer`
           : '';
       const recommendedExtensionVersion = recommendedActivityExtensionVersion(record.metadata);
-      // A legacy Activity's own switch for a presence option is shown as that option alone.
-      const legacySettings = legacyPresenceSettings(record.metadata);
-      const settings = Array.isArray(record.metadata.settings)
-        ? record.metadata.settings.filter((setting) => !legacySettings.includes(setting)) : [];
       return redactActivityCapability({
         id: record.metadata.id,
         name: record.metadata.name,
@@ -991,10 +980,9 @@ export class ActivityManager {
         } : {}),
         network: Array.isArray(record.metadata.network) ? [...record.metadata.network] : [],
         ...(record.metadata.apiVersion === 2 ? { pageAccess: structuredClone(record.metadata.pageAccess || {}) } : {}),
-        settings: structuredClone(settings),
-        ...(legacySettings.length ? { legacySettings: legacySettings.map(({ id, label }) => ({ id, label })) } : {}),
+        settings: Array.isArray(record.metadata.settings) ? structuredClone(record.metadata.settings) : [],
         ...(record.metadata.settingsUi ? { settingsUi: structuredClone(record.metadata.settingsUi) } : {}),
-        settingValues: normalizeActivitySettings(settings, record.settingValues),
+        settingValues: normalizeActivitySettings(record.metadata.settings || [], record.settingValues),
         rawReport: diagnostics.rawReport || null,
         normalizedReport: diagnostics.normalizedReport || null,
         lastReport: diagnostics.lastReport || null,
@@ -1203,13 +1191,6 @@ export class ActivityManager {
   async setActivitySettingInternal(id, settingId, value) {
     const record = (await this.load())[id];
     if (!record) throw new Error(`Activity ${id} is not installed.`);
-    if (legacyPresenceSettings(record.metadata).some((setting) => setting.id === settingId)) {
-      // A folded legacy switch is the presence option of the same name.
-      if (typeof value !== 'boolean') throw new Error(`Value for Activity setting ${settingId} is invalid.`);
-      await this.setPreferencesInternal(id, { [settingId]: value });
-      const settings = this.settingsFor(id);
-      return { id, settingId, value: settings[settingId], settings };
-    }
     const definitions = record.metadata.settings || [];
     const previous = normalizeActivitySettings(definitions, record.settingValues);
     const next = mergeActivitySetting(definitions, previous, settingId, value);
@@ -1343,10 +1324,8 @@ export class ActivityManager {
 
   async installInternal(activityPackage) {
     const metadata = validateActivityMetadata(activityPackage?.metadata, { lenient: true });
-    // Only new packages are held to this; stored ones keep loading until updated. Packages
-    // written for ChudPresence before 2.2.0 may repeat an on/off option, which folds into it.
-    const legacySettings = legacyPresenceSettings(metadata);
-    rejectReservedActivitySettings((metadata.settings || []).filter((setting) => !legacySettings.includes(setting)));
+    // Only new packages are held to this; stored ones keep loading until updated.
+    rejectReservedActivitySettings(metadata.settings);
     if (!isSupportedActivityApiVersion(metadata.apiVersion)) throw new Error('This Activity requires an unsupported API version.');
     const code = validateActivitySource(activityPackage?.source);
     const icon = validateActivityIcon(activityPackage?.icon);
@@ -1416,10 +1395,9 @@ export class ActivityManager {
       installedAt: previous?.installedAt || now,
       updatedAt: now,
       source,
-      ...foldLegacyPresenceSettings(metadata,
-        adoptDroppedPresenceSettings(previous?.preferences || defaults.preferences,
-          previous?.metadata?.settings, previous?.settingValues, metadata.settings),
-        previous?.settingValues),
+      preferences: adoptDroppedPresenceSettings(previous?.preferences || defaults.preferences,
+        previous?.metadata?.settings, previous?.settingValues, metadata.settings),
+      settingValues: normalizeActivitySettings(metadata.settings || [], previous?.settingValues),
       ...(hasConfiguredSiteAccess(metadata) ? { sites: configuredActivitySites(previous || { metadata }) } : {}),
       ...(previous && (previous.pendingUpgrade || previous.metadata.version !== metadata.version)
         ? (() => {
@@ -1818,31 +1796,15 @@ export class ActivityManager {
     const record = records[id];
     if (!record) throw new Error(`Activity ${id} is not installed.`);
     const previous = record.preferences;
-    const previousValues = record.settingValues;
     record.preferences = mergeActivityPreferences(previous, patch);
-    // A legacy Activity's own switch for an option follows it, and its code hears the change.
-    const legacySettings = legacyPresenceSettings(record.metadata);
-    const changedSettings = [];
-    if (legacySettings.length) {
-      const values = normalizeActivitySettings(record.metadata.settings, previousValues);
-      for (const { id: settingId } of legacySettings) {
-        if (values[settingId] === record.preferences[settingId]) continue;
-        values[settingId] = record.preferences[settingId];
-        changedSettings.push(settingId);
-      }
-      record.settingValues = values;
-    }
     record.updatedAt = Date.now();
     try {
       await this.save();
     } catch (error) {
       if (previous === undefined) delete record.preferences;
       else record.preferences = previous;
-      if (previousValues === undefined) delete record.settingValues;
-      else record.settingValues = previousValues;
       throw error;
     }
-    for (const settingId of changedSettings) await this.notifyActivitySettingsChanged(id, settingId);
     return { id, preferences: normalizeActivityPreferences(record.preferences) };
   }
 

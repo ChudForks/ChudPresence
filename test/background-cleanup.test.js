@@ -8,6 +8,7 @@ import { createForegroundTracker } from '../extension/core/foreground.js';
 import { createPresenceSession } from '../extension/core/presence.js';
 import { createPresenceClearDelay } from '../extension/core/presence-clear-delay.js';
 import * as settings from '../extension/core/settings.js';
+import * as siteSuggestionsModule from '../extension/core/site-suggestions.js';
 import { migratePlatformSettings } from '../extension/platform/migration.js';
 
 const source = (await readFile(new URL('../extension/background.js', import.meta.url), 'utf8'))
@@ -49,7 +50,8 @@ async function createBackgroundHarness(activityPreferences = {}, {
     action: { setTitle() {} },
   };
   const ready = vm.runInNewContext(`${source}\nensureActivityReady();`, {
-    ...settings, ...activityPriority,
+    ...settings, ...activityPriority, ...siteSuggestionsModule,
+    readCatalogCache: async () => ({ catalog: null, fetchedAt: 0 }), fetchCatalog: async () => ({}), downloadActivity: async () => ({}),
     chrome, isFirefox: false, browserApi: chrome, registerOnboarding() {}, ActivityRegistry, createForegroundTracker, migratePlatformSettings,
     createPresenceSession: options => createPresenceSession({ ...options, now }),
     Date: class extends Date { static now() { return now(); } },

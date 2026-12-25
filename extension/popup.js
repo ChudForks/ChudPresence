@@ -3,6 +3,8 @@ import { DEFAULT_SETTINGS, normalizeSettings } from './core/settings.js';
 import { activityOptionKey, activityOptionMessage, activityOptionValue, readActivityOption, renderActivityOptions, writeActivityOption } from './activity-settings-ui.js';
 import { createPopupPriorityEditor } from './popup-priority.js';
 import { createPopupLink } from './popup-link.js';
+import { createPopupUpdates } from './popup-updates.js';
+import { createSiteSuggestionControl } from './site-suggestions-ui.js';
 
 // Toolbar popups can be outside the browser's windows focus model. This port
 // reports only this trusted popup's native focus and its owning browser window.
@@ -65,6 +67,17 @@ let accountError = '';
 let renderedAccounts = '';
 const failedAvatars = new Set();
 const priorityEditor = createPopupPriorityEditor({ document, sendMessage: activityMessage, onApplied: () => { void refresh(); } });
+const updatesNotice = createPopupUpdates({ document, api: chrome, sendMessage: activityMessage,
+  onUpdated: () => refreshInstalledActivities().catch(() => {}) });
+const siteSuggestionControl = createSiteSuggestionControl({
+  api: chrome,
+  send: activityMessage,
+  toggle: document.getElementById('site-suggestions'),
+  status: document.getElementById('site-suggestions-status'),
+  notice: document.getElementById('site-suggestions-notice'),
+  restore: document.getElementById('site-suggestions-restore'),
+  unhide: document.getElementById('site-suggestions-unhide'),
+});
 
 function setSafeIcon(image, icon) {
   image.onerror = () => {
@@ -246,6 +259,7 @@ async function refreshInstalledActivities(openActivityId = '') {
   }
   renderInstalledActivityTiles();
   renderInstalledActivitySettings(openActivityId);
+  updatesNotice.update(installedActivities);
   if (lastState) renderDashboard(lastState);
   return installedActivities;
 }
@@ -304,6 +318,8 @@ function savedAccounts(delivery, authenticated) {
         id: account.id,
         username: String(account.username || 'Discord account'),
         active: account.active === true,
+        reconnectRequired: account.reconnectRequired === true,
+        refreshError: account.refreshError || '',
         avatarUrl: typeof account.avatarUrl === 'string' && account.avatarUrl.startsWith('https://cdn.discordapp.com/avatars/')
           ? account.avatarUrl : '',
       }))
@@ -352,16 +368,18 @@ function accountRow(account) {
   option.type = 'button';
   option.className = 'account-option';
   option.dataset.accountId = account.id;
-  if (account.active) option.setAttribute('aria-current', 'true');
+  if (account.reconnectRequired) option.dataset.reconnect = 'true';
+  else if (account.active) option.setAttribute('aria-current', 'true');
   else option.dataset.accountSwitch = account.id;
-  option.setAttribute('aria-label', account.active ? `${account.username}, sharing now` : `Switch to ${account.username}`);
+  option.setAttribute('aria-label', account.reconnectRequired ? `Reconnect ${account.username}`
+    : account.active ? `${account.username}, sharing now` : `Switch to ${account.username}`);
   option.disabled = accountBusy;
   const name = document.createElement('span');
   name.className = 'account-name';
   name.textContent = account.username;
   const state = document.createElement('span');
   state.className = 'account-state';
-  state.textContent = account.active ? 'Active' : 'Switch';
+  state.textContent = account.reconnectRequired ? 'Reconnect' : account.active ? 'Active' : 'Switch';
   option.append(accountAvatar(account), name, state);
   item.append(option);
   return item;
@@ -389,23 +407,26 @@ function settingsAccountRow(account, mirrorState) {
   const name = document.createElement('strong');
   name.textContent = account.username;
   const state = document.createElement('small');
-  const [mirrorText, mirrorClass] = account.active
+  const [mirrorText, mirrorClass] = account.reconnectRequired ? ['Reconnect required', 'is-warning']
+    : account.refreshError ? [`Renewal delayed (${account.refreshError})`, 'is-warning']
+    : account.active
     ? [mirrorState?.state === 'link' ? 'Active account · through ChudPresence Link' : 'Active account', '']
     : mirrorStateText(mirrorState);
   state.textContent = mirrorText;
   state.title = mirrorText;
   if (mirrorClass) state.classList.add(mirrorClass);
-  state.classList.toggle('is-active', account.active);
+  state.classList.toggle('is-active', account.active && !mirrorClass);
   copy.append(name, state);
   item.append(accountAvatar(account), copy);
-  if (!account.active) {
+  if (!account.active || account.reconnectRequired) {
     const use = document.createElement('button');
     use.type = 'button';
     use.className = 'small-action';
     use.dataset.action = 'use';
-    use.dataset.accountSwitch = account.id;
-    use.textContent = 'Use';
-    use.setAttribute('aria-label', `Use ${account.username}`);
+    if (account.reconnectRequired) use.dataset.reconnect = 'true';
+    else use.dataset.accountSwitch = account.id;
+    use.textContent = account.reconnectRequired ? 'Reconnect' : 'Use';
+    use.setAttribute('aria-label', `${use.textContent} ${account.username}`);
     use.disabled = accountBusy;
     item.append(use);
   }
@@ -486,10 +507,10 @@ function renderDiscord(delivery = {}) {
   if (accounts.length) {
     // The chip names the publishing account and opens the account switcher.
     discordAction.dataset.action = 'accounts';
-    discordAction.dataset.state = active ? 'active' : 'choose';
+    discordAction.dataset.state = active && !active.reconnectRequired ? 'active' : 'choose';
     if (accountsChanged) {
       const label = document.createElement('span');
-      label.textContent = active ? active.username : 'Choose account';
+      label.textContent = active?.reconnectRequired ? 'Reconnect' : active ? active.username : 'Choose account';
       discordAction.replaceChildren(...(active ? [accountAvatar(active)] : []), label);
     }
     discordAction.setAttribute('aria-label', active
@@ -515,8 +536,10 @@ function renderDiscord(delivery = {}) {
   for (const button of [discordAction, settingsDiscordAction, discordAddAccount, discordDisconnect]) button.disabled = accountBusy;
 
   document.getElementById('discord-title').textContent = local ? 'Local Discord connected'
+    : active?.reconnectRequired ? 'Reconnect Discord'
     : authenticated ? 'Discord connected' : accounts.length ? 'Choose a Discord account' : 'Connect Discord';
   discordStatus.textContent = accountBusy ? discordStatus.textContent
+    : active?.reconnectRequired ? `${active.username} · Reconnect required`
     : handoff && active ? `Sharing as ${active.username}${linkIds.has(active.id) ? ' through ChudPresence Link' : ''}`
     : local ? `Using ChudPresence Link${active ? ` · fallback ${active.username}` : ''}`
       : active ? `Sharing as ${active.username}` : accounts.length ? 'No account selected' : 'Not connected';
@@ -814,6 +837,7 @@ function removeDiscordAccount(button) {
 function handleAccountListClick(event) {
   const button = event.target?.closest?.('button');
   if (!button || button.disabled) return;
+  if (button.dataset.reconnect) return connectDiscordAccount();
   if (button.dataset.accountSwitch) return switchDiscordAccount(button.dataset.accountSwitch);
   if ('accountRemove' in button.dataset) return removeDiscordAccount(button);
 }
@@ -825,6 +849,7 @@ settingsTab.addEventListener('click', () => {
   showView('settings');
   // Settings is not polled: pick up current account and mirror state on opening.
   void refresh();
+  void siteSuggestionControl.refresh();
   refreshInstalledActivities().catch((error) => {
     setSaveFeedback('error', error.message || 'Could not refresh installed Activities.');
   });
@@ -908,6 +933,8 @@ if (location.hash === '#settings') showView('settings');
 if (location.hash === '#link') { showView('link'); void linkPanel.refresh(); }
 refresh();
 refreshInstalledActivities().catch(() => {});
+void updatesNotice.refresh();
+void siteSuggestionControl.refresh();
 setInterval(() => {
   if (['activity', 'link'].includes(document.body.dataset.view)) refresh();
 }, 1000);

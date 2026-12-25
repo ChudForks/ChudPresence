@@ -14,6 +14,12 @@ const CDN_ORIGIN = 'https://cdn.discordapp.com';
 const PROFILE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 // After any attempt, including a failed one, wait before reading the profile again.
 const PROFILE_RETRY_MS = 15 * 60 * 1000;
+const HOUR = 3_600_000;
+const CHECK_ALARM = 'discord-oauth-check';
+const RETRY_PREFIX = 'discord-oauth-retry:';
+const MAX_RETRIES = 5;
+const OAUTH_CODES = new Set(['invalid_grant', 'invalid_client', 'invalid_request', 'invalid_scope',
+  'unauthorized_client', 'unsupported_grant_type', 'server_error', 'temporarily_unavailable']);
 export const MAX_DISCORD_ACCOUNTS = 10;
 
 let accounts = [];
@@ -87,6 +93,10 @@ function accountName(account) {
   return account?.user?.username || 'Discord account';
 }
 
+function needsReconnect(account) {
+  return account.reconnectRequired || (!account.refreshToken && Date.now() >= account.expiresAt);
+}
+
 // A custom avatar on Discord's CDN, rebuilt from the user ID and avatar hash so
 // no other address is ever stored or loaded. Default avatars fall back to initials.
 function avatarUrl(userId, hash) {
@@ -122,6 +132,11 @@ function normalizeAccount(value) {
     accessToken: value.accessToken,
     refreshToken: typeof value.refreshToken === 'string' ? value.refreshToken : '',
     expiresAt: Number(value.expiresAt) || 0,
+    refreshAt: Number(value.refreshAt) || (Number(value.expiresAt) || 0) - 48 * HOUR,
+    reconnectRequired: value.reconnectRequired === true,
+    retryAt: Number(value.retryAt) || 0,
+    retries: Number(value.retries) || 0,
+    refreshError: OAUTH_CODES.has(value.refreshError) ? value.refreshError : '',
     scope: typeof value.scope === 'string' ? value.scope : SCOPES.join(' '),
     user,
     addedAt: Number(value.addedAt) || Date.now(),
@@ -182,7 +197,16 @@ async function tokenRequest(parameters, accountId = '') {
   }
   if (!response.ok) {
     if (response.status === 429) throw rateLimitErrorFromResponse(response, result);
-    throw new Error(result.error_description || result.message || `Discord OAuth failed (${response.status}).`);
+    // Keep provider text and request data out of diagnostics. An OAuth 400
+    // is not a rejection of the presence payload (see isRequestRejected).
+    const code = OAUTH_CODES.has(result?.error) ? result.error : '';
+    const error = new Error(`Discord OAuth failed (${response.status}${code ? ', ' + code : ''}).`);
+    error.oauthCode = code;
+    error.oauthStatus = response.status;
+    throw error;
+  }
+  if (typeof result?.access_token !== 'string' || !result.access_token.trim()) {
+    throw new Error('Discord returned an incomplete OAuth response.');
   }
 
   const expiresIn = Number(result.expires_in);
@@ -190,34 +214,111 @@ async function tokenRequest(parameters, accountId = '') {
   // Refresh early without extending a short-lived token past its expiration.
   const refreshMarginSeconds = Math.min(60, lifetimeSeconds / 10);
   const account = findAccount(accountId);
+  const expiration = Date.now() + lifetimeSeconds * 1000;
   const credentials = {
     accessToken: result.access_token,
-    refreshToken: result.refresh_token || account?.refreshToken || '',
-    expiresAt: Date.now() + (lifetimeSeconds - refreshMarginSeconds) * 1000,
+    refreshToken: typeof result.refresh_token === 'string' && result.refresh_token.trim()
+      ? result.refresh_token : account?.refreshToken || '',
+    expiresAt: expiration - refreshMarginSeconds * 1000,
+    // Reserve up to the last third for scheduled renewal. On-demand access
+    // can still use a valid token if proactive renewal temporarily fails.
+    refreshAt: expiration - Math.min(48 * HOUR, lifetimeSeconds * 1000 / 3),
+    reconnectRequired: false, retryAt: 0, retries: 0, refreshError: '',
     scope: result.scope || SCOPES.join(' '),
   };
   if (!account) return credentials;
   Object.assign(account, credentials);
-  await persistAccounts();
+  // A rotated token may be single-use. Retry the write, never the exchange.
+  await persistAccounts().catch(() => persistAccounts());
   return account.accessToken;
+}
+
+function reconnectError(account) {
+  return new Error(`Reconnect ${accountName(account)} to Discord to continue sharing.`);
+}
+
+async function renewAccount(account) {
+  const version = accountVersion(account.id);
+  try {
+    return await tokenRequest({ grant_type: 'refresh_token', refresh_token: account.refreshToken }, account.id);
+  } catch (error) {
+    if (version !== accountVersion(account.id) || findAccount(account.id) !== account) throw error;
+    const status = error.oauthStatus;
+    account.refreshError = error.oauthCode || '';
+    if ([400, 401, 403].includes(status) && error.oauthCode === 'invalid_grant') {
+      account.reconnectRequired = true;
+      account.retryAt = 0;
+      await persistAccounts();
+      throw reconnectError(account);
+    }
+    const transient = error instanceof DiscordRateLimitError || status >= 500 || status === 408 ||
+      ['TypeError', 'TimeoutError', 'AbortError'].includes(error.name) ||
+      ['server_error', 'temporarily_unavailable'].includes(error.oauthCode);
+    if (transient && account.retries < MAX_RETRIES) {
+      // Let the worker sleep between retries. Keep Discord's longer cooldowns.
+      const delay = 30_000 * 2 ** account.retries * (1 + Math.random() / 4);
+      account.retries++;
+      account.retryAt = Date.now() + Math.ceil(Math.max(delay, error.retryAfterMs || 0));
+      await chrome.alarms.create(RETRY_PREFIX + account.id, { when: account.retryAt });
+    } else {
+      account.retries = 0;
+      account.retryAt = Date.now() + Math.max(15 * 60_000, error.retryAfterMs || 0);
+    }
+    await persistAccounts();
+    throw error;
+  }
 }
 
 function refreshAccessToken(accountId) {
   const account = findAccount(accountId);
+  if (account?.reconnectRequired) return Promise.reject(reconnectError(account));
   if (!account?.refreshToken) {
     return Promise.reject(new Error(`The Discord sign-in for ${accountName(account)} expired. Add the account again.`));
   }
   let pending = refreshPromises.get(accountId);
   if (!pending) {
-    pending = tokenRequest({
-      grant_type: 'refresh_token',
-      refresh_token: account.refreshToken,
-    }, accountId).finally(() => {
+    if (account.retryAt > Date.now()) {
+      const detail = account.refreshError ? ` (${account.refreshError})` : '';
+      return Promise.reject(new Error(`Discord token renewal delayed${detail}. Will try again later.`));
+    }
+    pending = renewAccount(account).finally(() => {
       if (refreshPromises.get(accountId) === pending) refreshPromises.delete(accountId);
     });
     refreshPromises.set(accountId, pending);
   }
   return pending;
+}
+
+async function checkAccounts(retryId = '', onRenewed) {
+  await initializeAuth();
+  const now = Date.now();
+  await Promise.allSettled(accounts.map(async account => {
+    if (account.reconnectRequired || !account.refreshToken) return;
+    if (retryId && (account.id !== retryId || !account.retries)) return;
+    if (account.retryAt > now) {
+      if (account.retries) await chrome.alarms.create(RETRY_PREFIX + account.id, { when: account.retryAt });
+      return;
+    }
+    if (account.retries || now >= account.refreshAt) {
+      await refreshAccessToken(account.id);
+      await onRenewed?.(account.id);
+    }
+  }));
+}
+
+export function registerTokenRenewal(onRenewed) {
+  const check = id => checkAccounts(id, onRenewed).catch(() => {});
+  chrome.runtime.onStartup.addListener(() => check());
+  chrome.alarms.onAlarm.addListener(({ name }) => {
+    if (name === CHECK_ALARM) return check();
+    if (name.startsWith(RETRY_PREFIX)) return check(name.slice(RETRY_PREFIX.length));
+  });
+  // Recreating the alarm on each service-worker wake would postpone it indefinitely.
+  void chrome.alarms.get(CHECK_ALARM).then(async alarm => {
+    if (alarm) return;
+    await chrome.alarms.create(CHECK_ALARM, { periodInMinutes: 360 });
+    await check();
+  }).catch(() => {});
 }
 
 export function initializeAuth() {
@@ -243,13 +344,15 @@ export function getAuthState() {
   const active = findAccount(activeAccountId);
   return {
     configured: true,
-    authenticated: Boolean(active?.accessToken),
+    authenticated: Boolean(active?.accessToken && !needsReconnect(active)),
     user: active?.user || null,
     activeAccountId: active?.id || '',
     accounts: accounts.map(account => ({
       id: account.id,
       username: accountName(account),
       active: account.id === activeAccountId,
+      ...(needsReconnect(account) ? { reconnectRequired: true } : {}),
+      ...(account.refreshError ? { refreshError: account.refreshError } : {}),
       ...(account.user?.avatarUrl ? { avatarUrl: account.user.avatarUrl } : {}),
     })),
   };
@@ -268,6 +371,7 @@ export async function getAccessToken(forceRefresh = false, accountId = undefined
   const id = accountId ?? activeAccountId;
   const account = findAccount(id);
   if (!account?.accessToken) throw new Error('Connect Discord first.');
+  if (needsReconnect(account)) throw reconnectError(account);
   if (!forceRefresh && Date.now() < account.expiresAt) return account.accessToken;
   return refreshAccessToken(id);
 }
@@ -295,7 +399,7 @@ export async function discordRequest(path, options = {}, retry = true, accountId
   });
 
   if (response.status === 401 && retry && findAccount(id)?.refreshToken) {
-    await getAccessToken(true, id);
+    if (findAccount(id)?.accessToken === accessToken) await getAccessToken(true, id);
     return discordRequest(path, options, false, id);
   }
   if (response.status === 204) return null;
@@ -360,6 +464,8 @@ async function saveAuthorizedAccount(credentials, user) {
   const existing = user?.id ? findAccount(user.id) : null;
   const profileCheckedAt = user ? Date.now() : 0;
   if (existing) {
+    accountVersions.set(existing.id, accountVersion(existing.id) + 1);
+    refreshPromises.delete(existing.id);
     Object.assign(existing, credentials, { user, profileCheckedAt });
     await persistAccounts();
     return existing.id;

@@ -85,9 +85,11 @@
 
       <section class="view" id="updates-view" role="tabpanel" aria-labelledby="tab-updates" tabindex="0" hidden>
         <div class="view-heading">
-          <div><span class="view-tag">Catalog</span><h2 id="updates-title">Activity updates</h2><p class="view-description">Review new versions and their access requirements before updating.</p></div>
+          <div><span class="view-tag">Catalog</span><h2 id="updates-title">Activity updates</h2><p class="view-description">Update from each card, or all at once. An update that changes its access shows you what changes first.</p></div>
+          <button class="button primary update-all-button" id="update-all" type="button" hidden>Update all</button>
         </div>
         <div class="activity-list" id="updates-list" aria-label="Activity updates"></div>
+        <p class="list-help">Select a card to review its details and settings. Remove Activities from Installed.</p>
       </section>
 
       <section class="view" id="developer-view" role="tabpanel" aria-labelledby="tab-developer" tabindex="0" hidden>
@@ -168,6 +170,22 @@
         <div class="dialog-actions">
           <button class="button secondary" id="cancel-missing-features" type="button">Not now</button>
           <button class="button primary" id="confirm-missing-features" type="button">Install anyway</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog class="user-scripts-dialog new-access-dialog" id="new-access-dialog" aria-labelledby="new-access-title" aria-describedby="new-access-summary">
+      <div class="dialog-content">
+        <span class="dialog-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 22s8-3.7 8-10V5l-8-3-8 3v7c0 6.3 8 10 8 10Z"/><path d="M12 8v5m0 3h.01"/></svg></span>
+        <span class="eyebrow" id="new-access-eyebrow">Update</span>
+        <h2 id="new-access-title">This update asks for more access</h2>
+        <p id="new-access-summary"></p>
+        <div id="new-access-list"></div>
+        <p id="new-access-prompt" hidden></p>
+        <div class="dialog-actions">
+          <button class="button secondary" id="cancel-new-access" type="button">Not now</button>
+          <button class="button secondary" id="review-new-access" type="button">Review details</button>
+          <button class="button primary" id="confirm-new-access" type="button">Update</button>
         </div>
       </div>
     </dialog>

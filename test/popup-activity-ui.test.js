@@ -7,7 +7,9 @@ import { DEFAULT_SETTINGS } from '../extension/core/settings.js';
 import { DEFAULT_ACTIVITY_PRIORITY_RULES, normalizeActivityPriorityRules } from '../extension/core/activity-priority.js';
 import { createPopupPriorityEditor } from '../extension/popup-priority.js';
 import { createPopupLink } from '../extension/popup-link.js';
+import { createPopupUpdates, UPDATE_CHECKED_KEY, UPDATE_CHECK_INTERVAL_MS } from '../extension/popup-updates.js';
 import * as activitySettingsUi from '../extension/activity-settings-ui.js';
+import { createSiteSuggestionControl } from '../extension/site-suggestions-ui.js';
 
 class FakeClassList {
   constructor(element) { this.element = element; }
@@ -254,7 +256,9 @@ const popupHtmlPromise = readFile(new URL('../extension/popup.html', import.meta
 
 async function createPopupHarness({ activities = [], state = {}, rejectNext = null,
   firefox = false, setupCompleted = false, userScriptsPermission = true,
-  priorityRules = normalizeActivityPriorityRules(), respond = null } = {}) {
+  priorityRules = normalizeActivityPriorityRules(), respond = null,
+  catalog = null, freshCatalog = null, catalogFetchedAt = 0, catalogPermission = false, checkedAt = 0,
+  now = 1_800_000_000_000, extensionVersion = '2.2.0' } = {}) {
   const [source, html, settingsModule, activitySettingsModule] = await Promise.all([
     popupSourcePromise,
     popupHtmlPromise,
@@ -268,6 +272,9 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
   }));
   const calls = [];
   const storageWrites = [];
+  const catalogFetches = [];
+  const permissionChecks = [];
+  const reviewOpens = [];
   const dashboard = {
     settings: { ...DEFAULT_SETTINGS },
     delivery: { authenticated: false, available: false },
@@ -283,6 +290,7 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
   let rejection = rejectNext;
   const chrome = {
     runtime: {
+      getManifest: () => ({ version: extensionVersion }),
       connect() { return { postMessage() {} }; },
       async sendMessage(message) {
         calls.push(structuredClone(message));
@@ -332,9 +340,10 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
       },
     },
     windows: { async getCurrent() { return { id: 1 }; } },
+    permissions: { async contains(request) { permissionChecks.push(structuredClone(request)); return catalogPermission; } },
     storage: {
       local: {
-        async get() { return { firefoxOnboarding: { completed: setupCompleted } }; },
+        async get() { return { firefoxOnboarding: { completed: setupCompleted }, [UPDATE_CHECKED_KEY]: checkedAt }; },
         async set(values) { storageWrites.push(structuredClone(values)); dashboard.settings = { ...dashboard.settings, ...values }; },
       },
     },
@@ -353,18 +362,24 @@ async function createPopupHarness({ activities = [], state = {}, rejectNext = nu
     __activitySettings: activitySettingsModule,
     createPopupPriorityEditor,
     createPopupLink,
+    createSiteSuggestionControl,
+    createPopupUpdates: (options) => createPopupUpdates({ ...options, readCache: async () => ({ catalog: structuredClone(catalog), fetchedAt: catalogFetchedAt }),
+      fetchFresh: async (request) => { catalogFetches.push(request); return { catalog: structuredClone(freshCatalog || catalog), fetchedAt: now } }, now: () => now,
+      openReview: () => { reviewOpens.push(true); } }),
     ...activitySettingsUi,
   });
   const executableSource = source
     .replace(/^import \{[^}]+\} from '\.\/activity-settings-ui\.js';\r?\n/m, '')
     .replace("import { createPopupLink } from './popup-link.js';", '')
+    .replace("import { createPopupUpdates } from './popup-updates.js';", '')
     .replace("import { createPopupPriorityEditor } from './popup-priority.js';", '')
+    .replace("import { createSiteSuggestionControl } from './site-suggestions-ui.js';", '')
     .replace(/^import \{[^}]+\} from '\.\/platform\/browser-api.js';\r?\n/gm, '')
     .replace("import { DEFAULT_SETTINGS, normalizeSettings } from './core/settings.js';", 'const { DEFAULT_SETTINGS, normalizeSettings } = __settings;');
   vm.runInContext(`${executableSource}\nglobalThis.__popupTest = { refresh, refreshInstalledActivities, showActivitySettings, renderDashboard };`, context);
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
-  return { ...dom, context, calls, storageWrites, installed, dashboard };
+  return { ...dom, context, calls, storageWrites, installed, dashboard, catalogFetches, permissionChecks, reviewOpens };
 }
 
 function activityTiles(harness) {
@@ -1186,4 +1201,158 @@ test('with a Link that takes accounts one at a time, accounts on local Discord s
     'Also sharing on 2 other accounts. 1 through ChudPresence Link. Closing the browser clears them too, except after a crash.');
   assert.equal(popup.document.getElementById('discord-status').textContent, 'Sharing as main through ChudPresence Link');
   assert.match(popup.document.getElementById('hint').textContent, /Also on 2 other accounts\.$/);
+});
+
+const POPUP_NOW = 1_800_000_000_000;
+
+function updateActivities() {
+  const activities = [
+    { id: 'alpha', name: 'Alpha', version: '1.0.0', apiVersion: 2, enabled: true, icon: 'data:image/png;base64,alpha',
+      matches: ['https://alpha.example.test/*'], network: [], pageAccess: { url: true }, source: { type: 'repository' } },
+    { id: 'beta', name: 'Beta', version: '1.0.0', apiVersion: 1, enabled: true,
+      matches: ['https://beta.example.test/*'], network: [], source: { type: 'repository' } },
+    { id: 'gamma', name: 'Gamma', version: '2.0.0', apiVersion: 1, enabled: true,
+      matches: ['https://gamma.example.test/*'], network: [], source: { type: 'repository' } },
+  ];
+  const catalog = { activities: [
+    { ...activities[0], version: '1.1.0' },
+    { ...activities[1], version: '1.0.1', matches: ['https://beta.example.test/*', 'https://beta-cdn.example.test/*'] },
+    { ...activities[2], version: '2.0.0' },
+    { ...activities[2], id: 'needs-newer', name: 'Needs newer', version: '9.0.0', minExtensionVersion: '9.0.0' },
+  ] };
+  return { activities: [...activities, { ...activities[2], id: 'needs-newer', name: 'Needs newer' }], catalog };
+}
+
+async function settlePopup() {
+  for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+test('the popup names Activity updates, offers Update all, and says which need review in the Library', async () => {
+  const { activities, catalog } = updateActivities();
+  const harness = await createPopupHarness({ activities, catalog, catalogFetchedAt: POPUP_NOW - 60_000, catalogPermission: true });
+  await settlePopup();
+  const card = harness.elements.get('updates-card');
+  assert.equal(card.hidden, false);
+  assert.equal(harness.elements.get('updates-title').textContent, '2 Activity updates');
+  assert.equal(harness.elements.get('updates-copy').textContent, 'Alpha and Beta');
+  const review = harness.elements.get('updates-review');
+  assert.equal(review.hidden, false);
+  assert.equal(review.textContent, 'Beta needs review', 'Beta runs on a new website');
+  const updateAll = harness.elements.get('updates-all');
+  assert.equal(updateAll.hidden, false);
+  assert.equal(updateAll.textContent, 'Update all');
+  assert.equal(updateAll.getAttribute('aria-label'), 'Update Alpha, then review the rest in the Activity Library');
+  assert.deepEqual(harness.elements.get('updates-icons').children.map((icon) => icon.src),
+    ['data:image/png;base64,alpha', 'icons/icon32.png']);
+  assert.equal(harness.catalogFetches.length, 0, 'a recent catalog is not fetched again');
+  const html = await readFile(new URL('../extension/popup.html', import.meta.url), 'utf8');
+  assert.match(html, /id="updates-review" href="activities\.html\?view=updates&amp;review=1"/);
+});
+
+test('Update all applies the ready updates, then opens the Library to review the rest', async () => {
+  const { activities, catalog } = updateActivities();
+  let harness;
+  harness = await createPopupHarness({ activities, catalog, catalogFetchedAt: POPUP_NOW, respond(message) {
+    if (message.type !== 'ACTIVITY_UPDATE_ALL') return undefined;
+    for (const { id, version } of message.updates) harness.installed.find((activity) => activity.id === id).version = version;
+    return { ok: true, result: { updated: [{ id: 'alpha', name: 'Alpha', version: '1.1.0' }], failed: [], skipped: [] } };
+  } });
+  await settlePopup();
+  await harness.elements.get('updates-all').emit('click');
+  await settlePopup();
+  assert.deepEqual(harness.calls.find((call) => call.type === 'ACTIVITY_UPDATE_ALL').updates, [{ id: 'alpha', version: '1.1.0' }]);
+  assert.equal(harness.reviewOpens.length, 1, 'the Library opens for Beta');
+  assert.equal(harness.elements.get('updates-title').textContent, 'Beta has an update');
+  assert.equal(harness.elements.get('updates-status').textContent, 'Updated Alpha to v1.1.0.');
+});
+
+test('Update all asks the worker for the updates that change no access, then shows what it did', async () => {
+  const { activities, catalog } = updateActivities();
+  const ready = [...activities, { ...activities[0], id: 'delta', name: 'Delta', icon: undefined }];
+  const readyCatalog = { activities: [...catalog.activities.filter(({ id }) => id !== 'beta'), { ...catalog.activities[0], id: 'delta', name: 'Delta' }] };
+  let harness;
+  harness = await createPopupHarness({ activities: ready, catalog: readyCatalog, catalogFetchedAt: POPUP_NOW, respond(message) {
+    if (message.type !== 'ACTIVITY_UPDATE_ALL') return undefined;
+    for (const { id, version } of message.updates) harness.installed.find((activity) => activity.id === id).version = version;
+    return { ok: true, result: { updated: message.updates.map(({ id, version }) => ({ id, name: id === 'alpha' ? 'Alpha' : 'Delta', version })), failed: [], skipped: [] } };
+  } });
+  await settlePopup();
+  const updateAll = harness.elements.get('updates-all');
+  assert.equal(updateAll.textContent, 'Update all');
+  assert.equal(harness.elements.get('updates-review').hidden, true);
+  updateAll.focus();
+  await updateAll.emit('click');
+  await settlePopup();
+  const request = harness.calls.find((call) => call.type === 'ACTIVITY_UPDATE_ALL');
+  assert.deepEqual(request.updates, [{ id: 'alpha', version: '1.1.0' }, { id: 'delta', version: '1.1.0' }]);
+  assert.equal(harness.elements.get('updates-card').hidden, false, 'the outcome stays until the popup closes');
+  assert.equal(harness.elements.get('updates-title').textContent, 'Activities are up to date');
+  assert.equal(harness.elements.get('updates-copy').textContent, 'Updated 2 Activities.');
+  assert.equal(updateAll.hidden, true);
+  assert.equal(harness.document.activeElement, harness.elements.get('updates-card'));
+});
+
+test('a failed update keeps the popup open with its reason, and updates that all need review open the Library at once', async () => {
+  const { activities, catalog } = updateActivities();
+  const harness = await createPopupHarness({ activities, catalog, catalogFetchedAt: POPUP_NOW, respond(message) {
+    if (message.type !== 'ACTIVITY_UPDATE_ALL') return undefined;
+    return { ok: true, result: { updated: [], failed: [{ id: 'alpha', name: 'Alpha', error: 'Activity code integrity check failed.' }], skipped: [] } };
+  } });
+  await settlePopup();
+  await harness.elements.get('updates-all').emit('click');
+  await settlePopup();
+  assert.equal(harness.reviewOpens.length, 0, 'the popup stays to say what failed');
+  assert.equal(harness.elements.get('updates-title').textContent, '2 Activity updates');
+  const status = harness.elements.get('updates-status');
+  assert.equal(status.hidden, false);
+  assert.equal(status.textContent, "Couldn't update Alpha: Activity code integrity check failed.");
+  assert.ok(status.classList.contains('is-error'));
+  assert.equal(harness.elements.get('updates-review').hidden, false, 'the review line still opens the Library');
+
+  const reviewOnly = await createPopupHarness({ activities, catalog: { activities: catalog.activities.filter(({ id }) => id !== 'alpha') },
+    catalogFetchedAt: POPUP_NOW });
+  await settlePopup();
+  assert.equal(reviewOnly.elements.get('updates-title').textContent, 'Beta has an update');
+  assert.equal(reviewOnly.elements.get('updates-copy').textContent, 'Version 1.0.1 changes what it can access');
+  const button = reviewOnly.elements.get('updates-all');
+  assert.equal(button.textContent, 'Update');
+  assert.equal(button.getAttribute('aria-label'), 'Review Beta in the Activity Library');
+  await button.emit('click');
+  assert.equal(reviewOnly.calls.some((call) => call.type === 'ACTIVITY_UPDATE_ALL'), false);
+  assert.equal(reviewOnly.reviewOpens.length, 1);
+});
+
+test('the popup hides the update notice when every Activity is current', async () => {
+  const { activities } = updateActivities();
+  const harness = await createPopupHarness({ activities, catalog: { activities }, catalogFetchedAt: POPUP_NOW });
+  await settlePopup();
+  assert.equal(harness.elements.get('updates-card').hidden, true);
+  const noCatalog = await createPopupHarness({ activities });
+  await settlePopup();
+  assert.equal(noCatalog.elements.get('updates-card').hidden, true);
+});
+
+test('an old catalog is refreshed from the popup only with catalog access, and at most every six hours', async () => {
+  const { activities, catalog } = updateActivities();
+  const stale = POPUP_NOW - UPDATE_CHECK_INTERVAL_MS - 1;
+  const current = { activities: activities.slice(0, 3) };
+
+  const refreshed = await createPopupHarness({ activities, catalog: current, freshCatalog: catalog,
+    catalogFetchedAt: stale, catalogPermission: true });
+  await settlePopup();
+  assert.deepEqual(refreshed.catalogFetches, [{ force: true }]);
+  assert.deepEqual(refreshed.permissionChecks[0].origins, ['https://raw.githubusercontent.com/*', 'https://api.github.com/*']);
+  assert.ok(refreshed.storageWrites.some((write) => write[UPDATE_CHECKED_KEY] === POPUP_NOW));
+  assert.equal(refreshed.elements.get('updates-card').hidden, false, 'updates found by the refresh appear');
+  assert.equal(refreshed.elements.get('updates-title').textContent, '2 Activity updates');
+
+  const withoutAccess = await createPopupHarness({ activities, catalog: current, catalogFetchedAt: stale, catalogPermission: false });
+  await settlePopup();
+  assert.equal(withoutAccess.catalogFetches.length, 0);
+  assert.equal(withoutAccess.storageWrites.some((write) => UPDATE_CHECKED_KEY in write), false);
+
+  const checkedRecently = await createPopupHarness({ activities, catalog: current, catalogFetchedAt: stale,
+    checkedAt: POPUP_NOW - 60_000, catalogPermission: true });
+  await settlePopup();
+  assert.equal(checkedRecently.catalogFetches.length, 0, 'a failed check is not retried on every opening');
 });

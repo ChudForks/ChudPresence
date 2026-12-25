@@ -78,7 +78,8 @@ class Element {
 }
 
 async function createLibrary({ installed = [], catalog = null, developerMode = false, respond = null, narrow = false,
-  downloadActivityImpl = null, fetchCatalogImpl = null, repositoryPermission = true, firefox = false, extensionVersion = '1.9.0' } = {}) {
+  downloadActivityImpl = null, fetchCatalogImpl = null, repositoryPermission = true, firefox = false, extensionVersion = '1.9.0',
+  href = 'https://example.test/activities.html' } = {}) {
   installed = structuredClone(installed);
   const [source, html] = await Promise.all([
     readFile(new URL('../extension/activities.js', import.meta.url), 'utf8'),
@@ -153,7 +154,7 @@ async function createLibrary({ installed = [], catalog = null, developerMode = f
     ...validator, ...developerDiagnostics, ...browserPlatform, document, chrome, JSON, URL, Uint8Array, btoa, structuredClone,
     isFirefox: firefox,
     navigator: { clipboard: { async writeText(value) { if (failCopy) throw new Error('Clipboard unavailable'); copied.push(value); } } },
-    location: { href: 'https://example.test/activities.html' },
+    location: { href },
     window: { matchMedia: () => ({ matches: narrow }) },
     matchMedia: () => ({ matches: narrow }),
     Option: class extends Element { constructor(label, value) { super('option'); this.textContent = label; this.value = value; } },
@@ -168,6 +169,7 @@ async function createLibrary({ installed = [], catalog = null, developerMode = f
     readCatalogCache: async () => ({ catalog, fetchedAt: 0 }),
     requestHostPermissions: async () => true,
     ...(await import('../extension/activity-settings-ui.js')),
+    ...(await import('../extension/core/activity-updates.js')),
     setInterval: (callback) => { polling = callback; },
   });
   vm.runInContext(source.replace(/^import[\s\S]*?from '[^']+';\r?\n/gm, ''), context);
@@ -1697,4 +1699,229 @@ test('A successful clear reports that history was cleared when the following ref
   assert.match(status, /refresh/i);
   assert.match(status, /Worker unavailable/);
   assert.equal(ui.elements.get('developer-clear-logs').disabled, false);
+});
+
+async function settle() {
+  for (let turn = 0; turn < 6; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** A Library whose installed copies are older than the catalog; installs replace them. */
+async function updatingLibrary(installedEntries, catalogEntries, { href } = {}) {
+  const state = { downloads: [] };
+  state.stored = installedEntries.map(({ record: overrides, ...entry }) => ({
+    ...entry, enabled: true, status: 'waiting', source: { type: 'repository' }, ...overrides,
+  }));
+  state.ui = await createLibrary({ installed: state.stored, catalog: { activities: catalogEntries }, async respond(message) {
+    if (message.type === 'ACTIVITY_LIBRARY_STATE') {
+      return { ok: true, result: { installed: structuredClone(state.stored), userScriptsPermission: true } };
+    }
+    if (message.type === 'ACTIVITY_INSTALL') {
+      const metadata = message.activityPackage.metadata;
+      state.stored = state.stored.map((entry) => entry.id === metadata.id ? { ...entry, ...metadata, source: { type: 'repository' } } : entry);
+      return { ok: true, result: metadata };
+    }
+    if (message.type === 'ACTIVITY_UPDATE_ALL') {
+      state.workerUpdates = (state.workerUpdates || []).concat(structuredClone(message.updates));
+      const updated = message.updates.map(({ id, version }) => {
+        const entry = state.stored.find((item) => item.id === id);
+        entry.version = version;
+        return { id, name: entry.name, version };
+      });
+      return { ok: true, result: { updated, failed: [], skipped: [] } };
+    }
+  }, ...(href ? { href } : {}), async downloadActivityImpl(id, catalog) {
+    state.downloads.push(id);
+    return { metadata: catalog.activities.find((item) => item.id === id), source: 'ChudPresence.clear();' };
+  } });
+  return state;
+}
+
+test('Updates cards offer Update instead of Remove and update in place when nothing new is asked for', async () => {
+  const catalogEntries = simpleCatalogEntries().map((entry) => ({ ...entry, version: '1.1.0' }));
+  const library = await updatingLibrary(simpleCatalogEntries(), catalogEntries);
+  const { ui } = library;
+  for (const view of ['discover', 'installed']) {
+    await showView(ui, view);
+    assert.equal(listRow(ui, view, 'alpha').querySelector('.activity-quick-action').textContent, 'Remove', `${view} keeps Remove`);
+  }
+  await showView(ui, 'updates');
+  const update = listRow(ui, 'updates', 'alpha').querySelector('.activity-quick-action');
+  assert.equal(update.textContent, 'Update');
+  assert.ok(update.classList.contains('quick-update'));
+  assert.equal(update.getAttribute('aria-label'), 'Update ALPHA to v1.1.0');
+  assert.equal(listRow(ui, 'updates', 'alpha').querySelector('.row-state').textContent, 'Update to v1.1.0');
+  update.focus();
+  await update.emit('click');
+  assert.deepEqual(library.downloads, ['alpha']);
+  assert.equal(ui.elements.get('new-access-dialog').open, false);
+  assert.equal(library.stored.find(({ id }) => id === 'alpha').version, '1.1.0');
+  assert.equal(listRow(ui, 'updates', 'alpha'), undefined);
+  assert.equal(ui.elements.get('update-count').textContent, '2');
+  assert.equal(ui.elements.get('updates-view').hidden, false, 'the person stays on Updates');
+  assert.equal(ui.elements.get('activity-inspector').hidden, true);
+  assert.equal(ui.elements.get('catalog-notice').textContent, 'ALPHA updated to v1.1.0.');
+  assert.equal(ui.document.activeElement, listRow(ui, 'updates', 'beta').querySelector('.activity-quick-action'));
+
+  await selectRow(ui, 'updates', 'beta');
+  const notice = inspectorDetail(ui).querySelector('.no-new-access');
+  assert.equal(notice.textContent, 'No access changes. v1.1.0 uses the same websites and network addresses as your installed v1.0.0, and reads the same from pages.');
+  assert.equal(inspectorDetail(ui).querySelector('.new-access'), null);
+});
+
+test('an update that asks for more access lists it before its card updates', async () => {
+  const [installedEntry] = simpleCatalogEntries();
+  const entry = { ...installedEntry, version: '1.1.0', matches: [...installedEntry.matches, 'https://alpha-music.example.test/*'],
+    network: ['https://api.alpha.example.test/*'], pageAccess: { url: true, title: true } };
+  const library = await updatingLibrary([installedEntry], [entry]);
+  const { ui } = library;
+  await showView(ui, 'updates');
+  const state = listRow(ui, 'updates', 'alpha').querySelector('.row-state');
+  assert.equal(state.textContent, 'v1.1.0 · New access');
+  assert.ok(state.classList.contains('new-access'));
+
+  const dialog = ui.elements.get('new-access-dialog');
+  await listRow(ui, 'updates', 'alpha').querySelector('.activity-quick-action').emit('click');
+  assert.equal(dialog.open, true);
+  assert.deepEqual(library.downloads, [], 'nothing is downloaded before the person agrees');
+  assert.equal(ui.elements.get('new-access-title').textContent, 'ALPHA asks for more access');
+  assert.equal(ui.elements.get('new-access-eyebrow').textContent, 'Update v1.0.0 → v1.1.0');
+  const listed = textContentTree(ui.elements.get('new-access-list'));
+  assert.match(listed, /Runs on new websites or pages.*https:\/\/alpha-music\.example\.test\/\*/);
+  assert.doesNotMatch(listed, /https:\/\/alpha\.example\.test/, 'websites the installed copy has are not new');
+  assert.match(listed, /Sends requests to new addresses.*https:\/\/api\.alpha\.example\.test\/\*/);
+  assert.match(listed, /Reads more from pages.*Page title \(the text on the browser tab\)/);
+  assert.equal(ui.elements.get('new-access-prompt').hidden, false);
+
+  await ui.elements.get('cancel-new-access').emit('click');
+  assert.equal(dialog.open, false);
+  assert.deepEqual(library.downloads, []);
+
+  await listRow(ui, 'updates', 'alpha').querySelector('.activity-quick-action').emit('click');
+  await ui.elements.get('review-new-access').emit('click');
+  assert.equal(dialog.open, false);
+  assert.equal(ui.elements.get('activity-inspector').hidden, false);
+  const notice = inspectorDetail(ui).querySelector('.new-access');
+  assert.match(textContentTree(notice), /v1\.1\.0 asks for more access than your installed v1\.0\.0/);
+  assert.match(textContentTree(notice), /https:\/\/api\.alpha\.example\.test\/\*/);
+  assert.equal(inspectorDetail(ui).querySelector('.activity-install-action').textContent, 'Update to v1.1.0');
+  assert.deepEqual(library.downloads, []);
+
+  await ui.elements.get('inspector-close').emit('click');
+  await listRow(ui, 'updates', 'alpha').querySelector('.activity-quick-action').emit('click');
+  await ui.elements.get('confirm-new-access').emit('click');
+  await settle();
+  assert.deepEqual(library.downloads, ['alpha']);
+  assert.equal(library.stored[0].version, '1.1.0');
+  assert.equal(listRow(ui, 'updates', 'alpha'), undefined);
+  assert.equal(ui.elements.get('update-count').textContent, '0');
+});
+
+test('Update on a local package updates in place, and a dialog for changed access says it replaces the package', async () => {
+  const [alpha, beta] = simpleCatalogEntries();
+  const library = await updatingLibrary([
+    { ...alpha, record: { source: { type: 'local' } } },
+    { ...beta, matches: [...beta.matches, 'https://old-beta.example.test/*'], record: { source: { type: 'local' } } },
+  ], [{ ...alpha, version: '1.1.0' }, { ...beta, version: '1.1.0' }]);
+  const { ui } = library;
+  await showView(ui, 'updates');
+  await listRow(ui, 'updates', 'alpha').querySelector('.activity-quick-action').emit('click');
+  assert.deepEqual(library.downloads, ['alpha']);
+  assert.equal(ui.elements.get('new-access-dialog').open, false);
+  assert.equal(ui.elements.get('activity-inspector').hidden, true, 'the larger page stays closed');
+  assert.equal(ui.elements.get('updates-view').hidden, false);
+
+  await listRow(ui, 'updates', 'beta').querySelector('.activity-quick-action').emit('click');
+  assert.equal(ui.elements.get('new-access-dialog').open, true);
+  assert.match(ui.elements.get('new-access-summary').textContent, /Updating replaces your local package with the catalog version\./);
+  assert.deepEqual(library.downloads, ['alpha']);
+});
+
+test('an update that only gives up access still lists what changes before its card updates', async () => {
+  const [installedEntry] = simpleCatalogEntries();
+  const library = await updatingLibrary(
+    [{ ...installedEntry, matches: [...installedEntry.matches, 'https://old-alpha.example.test/*'], pageAccess: { url: true, media: true } }],
+    [{ ...installedEntry, version: '1.1.0' }]);
+  const { ui } = library;
+  await showView(ui, 'updates');
+  const row = listRow(ui, 'updates', 'alpha');
+  assert.equal(row.querySelector('.row-state').textContent, 'v1.1.0 · Less access');
+  assert.equal(row.querySelector('.row-state').classList.contains('new-access'), false);
+  await row.querySelector('.activity-quick-action').emit('click');
+  assert.equal(ui.elements.get('new-access-dialog').open, true);
+  assert.equal(ui.elements.get('new-access-title').textContent, 'ALPHA changes its access');
+  assert.equal(ui.elements.get('new-access-summary').textContent, 'This version needs less access than the one you have.');
+  const listed = textContentTree(ui.elements.get('new-access-list'));
+  assert.match(listed, /No longer runs on these websites or pages.*https:\/\/old-alpha\.example\.test\/\*/);
+  assert.match(listed, /Reads less from pages.*Media playback and visibility/);
+  assert.equal(ui.elements.get('new-access-prompt').hidden, true, 'nothing new for the browser to ask about');
+  await ui.elements.get('confirm-new-access').emit('click');
+  await settle();
+  assert.deepEqual(library.downloads, ['alpha']);
+  assert.equal(listRow(ui, 'updates', 'alpha'), undefined);
+});
+
+function reviewFixture() {
+  const [alpha, beta, gamma] = simpleCatalogEntries();
+  return {
+    installed: [alpha, { ...beta }, { ...gamma, record: { source: { type: 'local' } } }],
+    catalog: [{ ...alpha, version: '1.1.0' },
+      { ...beta, version: '1.1.0', matches: [...beta.matches, 'https://beta-music.example.test/*'] },
+      { ...gamma, version: '1.1.0' }],
+  };
+}
+
+test('Update all applies the ready updates, then asks about each of the rest in turn', async () => {
+  const fixture = reviewFixture();
+  const library = await updatingLibrary(fixture.installed, fixture.catalog);
+  const { ui } = library;
+  await showView(ui, 'updates');
+  const updateAll = ui.elements.get('update-all');
+  assert.equal(updateAll.hidden, false);
+  assert.equal(updateAll.textContent, 'Update all');
+  await updateAll.emit('click');
+  await settle();
+  assert.deepEqual(library.workerUpdates, [{ id: 'alpha', version: '1.1.0' }], 'only the update that needs no review goes to the worker');
+  assert.deepEqual(library.downloads, []);
+
+  const dialog = ui.elements.get('new-access-dialog');
+  assert.equal(dialog.open, true);
+  assert.equal(ui.elements.get('new-access-eyebrow').textContent, 'Review 1 of 2 · Update v1.0.0 → v1.1.0');
+  assert.equal(ui.elements.get('new-access-title').textContent, 'BETA asks for more access');
+  assert.equal(ui.elements.get('cancel-new-access').textContent, 'Skip');
+  assert.equal(ui.elements.get('review-new-access').hidden, true);
+  assert.equal(updateAll.disabled, true);
+  await ui.elements.get('cancel-new-access').emit('click');
+
+  assert.equal(dialog.open, true, 'the next review opens as the last one closes');
+  assert.equal(ui.elements.get('new-access-eyebrow').textContent, 'Review 2 of 2 · Update v1.0.0 → v1.1.0');
+  assert.equal(ui.elements.get('new-access-title').textContent, 'Replace your local GAMMA?');
+  await ui.elements.get('confirm-new-access').emit('click');
+  await settle();
+  assert.equal(dialog.open, false);
+  assert.deepEqual(library.downloads, ['gamma']);
+  assert.equal(ui.elements.get('catalog-notice').textContent, 'Updated ALPHA and GAMMA. Skipped BETA.');
+  assert.deepEqual(ui.elements.get('updates-list').children.map((row) => row.dataset.activityId), ['beta']);
+  assert.equal(updateAll.disabled, false);
+  assert.equal(updateAll.textContent, 'Update');
+});
+
+test('the popup sends the person to Updates, where only the reviews run, one at a time', async () => {
+  const fixture = reviewFixture();
+  const library = await updatingLibrary(fixture.installed, fixture.catalog,
+    { href: 'https://example.test/activities.html?view=updates&review=1' });
+  const { ui } = library;
+  await settle();
+  assert.equal(ui.elements.get('updates-view').hidden, false);
+  assert.equal(library.workerUpdates, undefined, 'updates that need no review are left to the popup or Update all');
+  assert.equal(ui.elements.get('new-access-dialog').open, true);
+  assert.equal(ui.elements.get('new-access-title').textContent, 'BETA asks for more access');
+  assert.match(ui.elements.get('catalog-notice').textContent, /2 updates need your review\. Each one opens here in turn\./);
+  await ui.elements.get('confirm-new-access').emit('click');
+  await settle();
+  assert.deepEqual(library.downloads, ['beta']);
+  assert.equal(ui.elements.get('new-access-title').textContent, 'Replace your local GAMMA?');
+  await ui.elements.get('cancel-new-access').emit('click');
+  await settle();
+  assert.equal(ui.elements.get('new-access-dialog').open, false);
+  assert.equal(ui.elements.get('catalog-notice').textContent, 'Updated BETA. Skipped GAMMA.');
 });

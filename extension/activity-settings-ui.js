@@ -17,7 +17,7 @@ export function builtInActivitySettings(activity) {
   // Only Activities that write lines for an alternative layout offer the switch, and each
   // one says what its layout shows.
   const alternative = activity?.settingsUi?.alternativeDisplay;
-  return withLegacyNotes(activity, [
+  return [
     { id: 'showPaused', type: 'boolean', label: 'Show while paused', accessibleLabel: 'Show while paused',
       description: 'Keep activity visible when playback stops', default: DEFAULT_ACTIVITY_PREFERENCES.showPaused },
     { id: 'statusDisplay', type: 'select', label: 'Status display', accessibleLabel: 'Status display',
@@ -35,28 +35,7 @@ export function builtInActivitySettings(activity) {
       description: 'Elapsed/remaining; off shows app time', default: DEFAULT_ACTIVITY_PREFERENCES.showTimestamps },
     { id: 'showButtons', type: 'boolean', label: 'Action buttons', accessibleLabel: 'Show action buttons',
       description: 'Add watch, play, or channel buttons', default: DEFAULT_ACTIVITY_PREFERENCES.showButtons },
-  ]);
-}
-
-/**
- * An Activity written before ChudPresence 2.2.0 can have its own switch for one of these
- * options, such as Show artwork. The worker folds it into the option, so the panel draws the
- * option alone and says it sets the Activity's switch too.
- */
-function legacySettingIds(activity) {
-  return new Set((Array.isArray(activity?.legacySettings) ? activity.legacySettings : [])
-    .map((setting) => setting?.id).filter((id) => typeof id === 'string'));
-}
-
-function withLegacyNotes(activity, options) {
-  const legacy = Array.isArray(activity?.legacySettings) ? activity.legacySettings : [];
-  if (!legacy.length) return options;
-  return options.map((option) => {
-    const setting = legacy.find((entry) => entry?.id === option.id);
-    if (!setting || typeof setting.label !== 'string' || !setting.label.trim()) return option;
-    const owner = typeof activity.name === 'string' && activity.name.trim() ? `${activity.name.trim()}’s` : 'this Activity’s';
-    return { ...option, description: `${option.description}. Also sets ${owner} own ${setting.label.trim()} switch` };
-  });
+  ];
 }
 
 function definitionsFor(activity, kind) {
@@ -193,10 +172,7 @@ export function renderActivityOptions({ document, activity, sites = null, onChan
   }
   // An Activity can leave out presence options it never uses, such as Show while paused
   // for one that never pauses. Their saved values stay as they are.
-  // An option that stands in for a legacy Activity's own switch is always shown.
-  const legacy = legacySettingIds(activity);
-  const hidden = new Set((Array.isArray(activity.settingsUi?.hiddenOptions) ? activity.settingsUi.hiddenOptions : [])
-    .filter((id) => !legacy.has(id)));
+  const hidden = new Set(Array.isArray(activity.settingsUi?.hiddenOptions) ? activity.settingsUi.hiddenOptions : []);
   const presence = builtInActivitySettings(activity).filter((setting) => !hidden.has(setting.id));
   if (presence.length) panel.append(settingGroup(document, activity, 'preference', 'Discord presence', presence, onChange));
   if (Array.isArray(activity.settings) && activity.settings.length) {

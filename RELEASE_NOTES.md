@@ -1,3 +1,35 @@
+# ChudPresence 2.2.1
+
+- Update Activities directly from their cards on the Activity Library's
+  **Updates** tab, or update everything at once with **Update all** from the
+  popup's update card or the Updates tab. Updates that do not change an
+  Activity's access install right away in the background; updates that add or
+  remove website, network, or page access, switch between trusted V1 and
+  sandboxed V2, replace a locally loaded package, or turn off a feature the
+  installed version has are shown one at a time for review before installing.
+- New optional **Suggest Activities** setting (off by default) in the popup's
+  **Settings** and as an optional step 4 in the setup guide. While on,
+  ChudPresence checks the HTTPS address of the selected tab locally against its
+  cached Activity catalog (never in private windows, never sending addresses
+  anywhere) and shows a prompt on supported sites offering **Add Activity** or
+  **Don't show again**. Turning it on requests optional `https://*/*` access
+  and uses the `scripting` permission to show the prompt; turning it off
+  removes that access and offers **Restore access** for any installed Activity
+  that relied on it.
+- Discord accounts now renew their tokens automatically in the background at
+  startup and every six hours (including inactive accounts and while sharing is
+  off), retry temporary failures with browser alarms, and stay saved through
+  transient OAuth errors instead of disappearing — prompting you to reconnect
+  only when authorization actually expires. Browser-close cleanup refreshes
+  automatically after token rotation.
+- Updated `PRIVACY.md` for **Suggest Activities**, local token renewal,
+  SweetFox (replacing 67Movies), and shared TMDB API key ownership and privacy
+  limits for SweetFox and Jellyfin.
+- Removed the temporary pre-2.2.0 legacy Activity settings handoff now that all
+  published Activities in the V1 and V2 catalogs have been updated for 2.2.0.
+  Minimum and recommended extension version checks continue to handle
+  compatibility.
+
 # ChudPresence 2.2.0
 
 - You can connect several Discord accounts and switch which one shares your

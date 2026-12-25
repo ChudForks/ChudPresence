@@ -986,6 +986,19 @@ test('after signing out of the active account a saved account can be chosen with
   await assert.rejects(harness.presence.switchAccount('main'), /no longer saved/);
 });
 
+test('scheduled token rotation refreshes active and mirrored close requests without publishing', async () => {
+  const h = createHarness({ accounts: twoAccounts, realMirror: true, storage: {
+    local: { [SESSION_KEY]: 'active', discordMirrorSessions: { alt: 'other' } }, session: {},
+  } });
+  await h.presence.initialize();
+  h.events.length = 0;
+  await h.presence.refreshShutdownCleanup('main');
+  await h.presence.refreshShutdownCleanup('alt');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.events, ['arm', 'arm:mirror:alt:alt-access']);
+  assert.equal(h.calls.length, 0);
+});
+
 test('the mirror is given the shared cleanup module and each account’s own access token', async () => {
   const harness = createHarness({ accounts: twoAccounts });
   await harness.presence.initialize();

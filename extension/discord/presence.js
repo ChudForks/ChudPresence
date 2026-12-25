@@ -103,7 +103,7 @@ const mirror = createMirrorPublisher({
   targets() {
     const state = getAuthState();
     return state.authenticated
-      ? state.accounts.filter(account => !account.active && !localAccounts.has(account.id)).map(account => account.id) : [];
+      ? state.accounts.filter(account => !account.active && !account.reconnectRequired && !localAccounts.has(account.id)).map(account => account.id) : [];
   },
   hasAccount,
   applicationId: getClientId,
@@ -151,6 +151,9 @@ function refreshIdleStatus() {
     return setStatus('configuration-required', 'Discord connection is unavailable in this build.', false);
   }
   if (!authState.authenticated) {
+    if (authState.accounts?.some(account => account.active && account.reconnectRequired)) {
+      return setStatus('disconnected', 'Reconnect your Discord account to resume sharing.', false);
+    }
     return setStatus('disconnected', disconnectWarning || (authState.accounts?.length
       ? 'Choose a Discord account to start sharing your activity.'
       : 'Connect Discord to start sharing your activity.'), false);
@@ -558,7 +561,21 @@ export const discordPresence = Object.freeze({
   },
 
   status() {
-    return { ...currentStatus, shutdownCleanup, lastCleanupAttempt, mirror: mirror.status() };
+    // Scheduled renewal can change authorization independently of presence writes.
+    const auth = getAuthState();
+    const expired = auth.accounts?.some(account => account.active && account.reconnectRequired);
+    return { ...currentStatus, ...auth, shutdownCleanup, lastCleanupAttempt, mirror: mirror.status(),
+      ...(expired && currentStatus.state !== 'connecting' ? {
+        state: 'disconnected', available: false, message: 'Reconnect your Discord account to resume sharing.',
+      } : {}) };
+  },
+
+  // A scheduled token rotation can happen between presence writes. Keep
+  // browser-close requests current without publishing the activity again.
+  refreshShutdownCleanup(accountId) {
+    if (!initialized) return;
+    return enqueue(() => accountId === getActiveAccountId()
+      ? armCurrentShutdownCleanup() : mirror.refreshShutdownCleanup(accountId));
   },
 
   async suspend() {
@@ -697,7 +714,7 @@ export const discordPresence = Object.freeze({
     const sessions = mirror.sessionAccounts?.() || [];
     const active = state.authenticated ? getActiveAccountId() : '';
     if (!active) return { wanted: [], sessions };
-    const others = mirror.isEnabled?.() ? state.accounts.filter(account => account.id !== active).map(account => account.id) : [];
+    const others = mirror.isEnabled?.() ? state.accounts.filter(account => account.id !== active && !account.reconnectRequired).map(account => account.id) : [];
     return { wanted: [active, ...others], sessions: [...new Set([...(sessionToken ? [active] : []), ...sessions])] };
   },
 

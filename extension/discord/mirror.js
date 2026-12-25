@@ -328,6 +328,11 @@ export function createMirrorPublisher({ request, storage, targets, hasAccount, a
       });
     },
 
+    refreshShutdownCleanup(accountId) {
+      const value = entries.get(accountId);
+      if (value?.token) armBackup(accountId, value);
+    },
+
     /** Accounts that may still have a mirrored session. */
     sessionAccounts() {
       return [...entries].filter(([, value]) => value.token).map(([id]) => id);

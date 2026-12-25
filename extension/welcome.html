@@ -27,9 +27,10 @@
             <li><button id="setup-nav-welcome" class="setup-nav is-active" type="button" aria-current="step"><span class="nav-number" aria-hidden="true">01</span><span>Welcome</span></button></li>
             <li><button id="setup-nav-permission" class="setup-nav" type="button"><span class="nav-number" aria-hidden="true">02</span><span>Enable Activities</span></button></li>
             <li><button id="setup-nav-discord" class="setup-nav" type="button"><span class="nav-number" aria-hidden="true">03</span><span>Connect Discord</span></button></li>
-            <li><button id="setup-nav-activity" class="setup-nav" type="button"><span class="nav-number" aria-hidden="true">04</span><span>Try it out</span></button></li>
+            <li><button id="setup-nav-suggest" class="setup-nav" type="button"><span class="nav-number" aria-hidden="true">04</span><span>Suggestions</span></button></li>
+            <li><button id="setup-nav-activity" class="setup-nav" type="button"><span class="nav-number" aria-hidden="true">05</span><span>Try it out</span></button></li>
           </ol>
-          <div class="setup-progress" id="setup-progress" role="progressbar" aria-label="Setup progress" aria-valuemin="1" aria-valuemax="4" aria-valuenow="1"><span></span></div>
+          <div class="setup-progress" id="setup-progress" role="progressbar" aria-label="Setup progress" aria-valuemin="1" aria-valuemax="5" aria-valuenow="1"><span></span></div>
         </nav>
         <div class="setup-layout">
           <div class="setup-content">
@@ -73,8 +74,28 @@
                 <details class="link-option"><summary>Using ChudPresence Link instead?</summary><p class="step-hint link-app-hint" id="link-app-hint"><a href="https://github.com/ChudForks/ChudPresence-Link/releases/tag/v0.4.1-build.cf1de1439101cbbece94a02d5aac484c24cd8d2e" target="_blank" rel="noopener noreferrer">Download ChudPresence Link from GitHub</a>, or search for <strong>ChudPresence Link</strong> in the Microsoft Store. Pair it from the <strong>Link</strong> tab in the ChudPresence popup. Link can share activity without this Discord sign-in.</p></details>
               </div>
             </section>
-            <section class="setup-panel setup-step" id="activity-step" aria-labelledby="activity-title" hidden>
+            <section class="setup-panel setup-step" id="suggest-step" aria-labelledby="suggest-title" hidden>
               <span class="step-number" aria-hidden="true">3</span>
+              <div class="step-content">
+                <div class="step-heading"><h2 id="suggest-title" tabindex="-1">Get Activity suggestions.</h2><span class="step-state" id="suggest-state">Optional</span></div>
+                <p class="panel-lead">Find out when a site you’re on has an Activity. Open YouTube Music, for example, and ChudPresence offers to add its Activity, with one click.</p>
+                <div class="instruction-card suggestion-card">
+                  <span class="instruction-label">BEFORE YOU TURN IT ON</span>
+                  <ul class="suggestion-facts">
+                    <li><strong>Every website you visit is checked.</strong> ChudPresence looks at the address of each website you open to see whether an Activity supports it, and shows a prompt when one does.</li>
+                    <li><strong>That information stays in the extension.</strong> The check happens on your device. The sites you visit are never sent to the developer or to anyone else.</li>
+                    <li><strong>You can undo it.</strong> Your browser asks for access to your data on all websites. Turning suggestions off in Settings removes that access. If you added Activities while it was on, your browser then asks to keep access to their sites.</li>
+                  </ul>
+                </div>
+                <button class="button primary panel-action" id="suggest-toggle" type="button" disabled>Checking suggestions…</button>
+                <p class="step-hint" id="suggest-status" aria-live="polite"></p>
+                <p class="step-hint suggestion-feedback" id="suggest-feedback" role="status" hidden></p>
+                <button class="button secondary" id="suggest-restore" type="button" hidden>Restore access</button>
+                <p class="step-hint">Each prompt has <strong>Add Activity</strong>, <strong>Don’t show again</strong> for that site, and a close button for when you’re not sure. This is optional: you can turn it on or off later in Settings.</p>
+              </div>
+            </section>
+            <section class="setup-panel setup-step" id="activity-step" aria-labelledby="activity-title" hidden>
+              <span class="step-number" aria-hidden="true">4</span>
               <div class="step-content">
                 <div class="step-heading"><h2 id="activity-title" tabindex="-1">Try your first Activity.</h2><span class="step-state" id="activity-state">Next</span></div>
                 <p class="panel-lead" id="activity-description">YouTube is included, so you can try it without downloading anything else. Enable Activities to get it ready.</p>
@@ -88,7 +109,7 @@
             <div class="setup-feedback-wrap"><p class="setup-feedback" id="setup-feedback" role="status" aria-live="polite">Checking your setup…</p></div>
             <footer class="setup-controls">
               <button class="back-button" id="setup-back" type="button" hidden><span aria-hidden="true">←</span> Back</button>
-              <span class="setup-position" id="setup-position">Step 1 of 4</span>
+              <span class="setup-position" id="setup-position">Step 1 of 5</span>
               <button class="button primary next-button" id="setup-next" type="button">Let’s get started <span aria-hidden="true">→</span></button>
               <button class="button primary next-button" id="finish-setup" type="button" disabled hidden>Finish setup <span aria-hidden="true">→</span></button>
             </footer>

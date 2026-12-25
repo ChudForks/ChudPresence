@@ -391,14 +391,6 @@ ChudPresence shows its own presence options for every Activity: `showPaused`,
 is built, so an Activity does not need settings of its own for them and cannot
 install with settings that use those IDs.
 
-Packages that still run on ChudPresence before 2.2.0 (no `minExtensionVersion`,
-or one below 2.2.0) may keep a boolean setting named `showPaused`, `showArtwork`,
-`showTimestamps`, or `showButtons`, as Activities published before 2.2.0 do. It
-folds into the presence option of the same name: the settings panel shows the
-option alone, and the package reads the option's value under its own setting ID,
-with a settings change event when the option changes. If the setting was off,
-the option starts off. Remove the setting when the package requires 2.2.0.
-
 An Activity that never uses one of these options can leave it out of its settings
 with `settingsUi.hiddenOptions` (extension 2.2.0), for example
 `"settingsUi": { "hiddenOptions": ["showPaused"] }` for one that never reports

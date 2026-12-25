@@ -1,4 +1,5 @@
 import { discordPresence } from '../discord/presence.js';
+import { registerTokenRenewal } from '../discord/auth.js';
 import { createLinkClient, prepareLinkNetwork } from '../link/client.js';
 import { createLinkPublisher, LINK_POLL_ALARM } from '../link/publisher.js';
 
@@ -17,6 +18,7 @@ export const presencePublisher = Object.freeze({
     publisher.configure(hooks);
     if (configured) return;
     configured = true;
+    registerTokenRenewal(discordPresence.refreshShutdownCleanup);
     chrome.alarms.onAlarm.addListener(alarm => {
       if (alarm.name === LINK_POLL_ALARM) void publisher.refresh().catch(() => {});
     });
